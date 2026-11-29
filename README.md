@@ -116,7 +116,7 @@ The **Settings** window has:
 - **Position and appearance:** corner, screen, width (160–1200 pt), opacity, corner radius and *Reset to top right*.
 - **Crop the Discord window's edges:** top, bottom, left and right, in points of the Discord window, plus *No cropping*. The 24 pt title bar is cropped by default. **Hide Discord's controls (top and bottom bars)** measures Discord's top and bottom button bars and crops them out. It also makes the parked Pop Out taller (16:9 video plus the bars), so the bars fall on the black borders instead of covering the video.
 - **Discord pop-out window:** the pop-out mode and the parking screen.
-- **Behavior:** clicks pass through the PiP (and the PiP nearly vanishes while the pointer is over it), ⌘⇧M and the mouse Back button over the PiP, **Above everything** (also over full-screen video, but then the PiP covers menus too), 15/30/60 frames per second and launch at login.
+- **Behavior:** clicks pass through the PiP (and the PiP nearly vanishes while the pointer is over it), ⌘⇧M and the mouse Back button over the PiP, **Above everything** (also over full-screen video, but then the PiP covers menus too), 15/30/60 frames per second and launch at login. Launch at login can also be set from Terminal: `"/Applications/Discord PiP.app/Contents/MacOS/DiscordPiP" --enable-login-item` (or `--disable-login-item`).
 
 ## Limitations and known issues
 
