@@ -1,0 +1,21 @@
+# build output
+build/
+*.app
+*.zip
+*.dSYM
+
+# macOS
+.DS_Store
+
+# editors
+.vscode/
+*.xcworkspace
+xcuserdata/
+
+# never commit signing material or secrets
+*.p8
+*.p12
+*.cer
+*.mobileprovision
+.env
+.claude/

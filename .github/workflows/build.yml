@@ -1,0 +1,23 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - name: Build universal app (ad-hoc signed)
+        run: make build SIGN_ID=-
+      - name: Check architectures
+        run: lipo -archs "build/Discord PiP.app/Contents/MacOS/DiscordPiP"

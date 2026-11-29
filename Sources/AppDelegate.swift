@@ -1,0 +1,809 @@
+import AppKit
+import Carbon.HIToolbox
+import Combine
+
+enum AppStatus: Equatable {
+    case starting
+    case paused
+    case needsPermission
+    case noDiscord
+    case noPopout
+    case connecting(String)
+    case live(String)
+    case stalled(String)
+    case error(String)
+
+    var text: String {
+        switch self {
+        case .starting: return L("Starting…")
+        case .paused: return L("PiP is hidden (⌃⌥⌘P)")
+        case .needsPermission: return "⚠︎ " + L("Screen Recording permission needed")
+        case .noDiscord: return L("Discord is not running")
+        case .noPopout: return L("Waiting for the Discord call pop-out window")
+        case .connecting(let t): return LF("Connecting: %@", t)
+        case .live(let t): return "● " + LF("Live: %@", t)
+        case .stalled(let t): return "⏸ " + LF("No new frames: %@", t)
+        case .error(let m): return LF("Error: %@", m)
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let settings = AppSettings.shared
+    private var statusItem: NSStatusItem!
+    private let pip = PiPController()
+    private let capture = CaptureController()
+    private var scanTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
+    private var observers: [NSObjectProtocol] = []
+
+    /// Source picked manually (from the menu); nil = automatic pop-out.
+    private var manualWindowID: CGWindowID?
+    private var source: SourceWindow?
+    private var missingTicks = 0
+    private var retryAfter: [CGWindowID: Date] = [:]
+    private var captureStartedAt: Date?
+    private var lastFrameAt: Date?
+    private let parker = PopoutParker()
+    private let call = DiscordCallControls()
+    /// ⌘⇧M hotkeys, registered only while the pointer is over the PiP (see updateHoverMuteHotKeys).
+    private var hoverMuteHotKeys: [UInt32] = []
+    /// How many times we've tried to turn on Stay On Top automatically, per pop-out window (at most 3).
+    private var autoOnTopAttempts: [CGWindowID: Int] = [:]
+    private var autoOnTopInFlight = false
+    /// Measuring Discord's bars was requested (new window, resize, click); stays pending until it succeeds (at most ~10 attempts).
+    private var insetsPending = true
+    private var insetsAttempts = 0
+    private var hoverInside = false
+    private var hoverWork: DispatchWorkItem?
+    private var lastStateRefresh = Date.distantPast
+    /// Automatic paths (⌘⇧M, click, hover) open the permission settings at most once per launch.
+    private var accessibilityPrompted = false
+    /// Measured Discord bars (top/bottom) in the pop-out; kept until they're measured again.
+    private var discordInsets: (top: CGFloat, bottom: CGFloat)?
+    private var insetsWindowID: CGWindowID?
+    private var insetsMeasuredAt = Date.distantPast
+    private var lastWindows: [SourceWindow] = []
+    private var notOnScreenTicks = 0
+    private var coveredTicks = 0
+    private var appliedParkMode: ParkMode?
+
+    private var status: AppStatus = .starting {
+        didSet { if status != oldValue { updateStatusIcon() } }
+    }
+
+    // MARK: - Launch
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupStatusItem()
+        HotKeys.shared.register(keyCode: kVK_ANSI_P) { [weak self] in self?.toggleEnabled() }
+        HotKeys.shared.register(keyCode: kVK_ANSI_L) { [weak self] in self?.toggleClickThrough() }
+
+        capture.fps = settings.fps
+        capture.onFrame = { [weak self] frame in self?.handle(frame) }
+        capture.onStopped = { [weak self] id, error in self?.captureStopped(windowID: id, error: error) }
+        pip.onCloseClicked = { [weak self] in self?.settings.enabled = false }
+        pip.onClickThroughClicked = { [weak self] in self?.settings.clickThrough = true }
+        pip.onSettingsClicked = { SettingsWindowController.shared.show() }
+        pip.onOpenDiscordClicked = { [weak self] in self?.openDiscord() }
+        pip.onMicClicked = { [weak self] in self?.pressCallControl(.mic) }
+        pip.onCameraClicked = { [weak self] in self?.pressCallControl(.camera) }
+        pip.onHangup = { [weak self] in self?.pressCallControl(.disconnect) }
+        pip.onShareStart = { [weak self] in self?.pressCallControl(.shareStart) }
+        pip.onShareStop = { [weak self] in self?.pressCallControl(.shareStop) }
+        pip.onClicked = { [weak self] unit in self?.forwardClick(unit) }
+        pip.onBackMouseButton = { [weak self] in
+            guard let self, self.settings.muteKeyOverPiP else { return }
+            self.pressCallControl(.mic, automatic: true)
+        }
+        AXWindows.limitMessagingTimeout()
+        pip.onHoverChanged = { [weak self] inside in
+            guard let self else { return }
+            self.hoverInside = inside
+            self.updateHoverMuteHotKeys()
+            self.hoverWork?.cancel()
+            guard inside else { return }
+            // Short delay: a mouse just passing over the PiP doesn't wake Discord's accessibility tree.
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.hoverInside, let src = self.source else { return }
+                    self.call.prepare(pid: src.pid) // tree ready for the buttons
+                    self.refreshCallState()
+                }
+            }
+            self.hoverWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        }
+
+        settings.objectWillChange
+            .receive(on: DispatchQueue.main) // also fires while a slider is being dragged (RunLoop.main would wait)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.settingsChanged() } }
+            .store(in: &cancellables)
+
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pip.layout() }
+        })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.restartCapture() }
+        })
+
+
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+        }
+
+        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        scanTimer = t
+        tick()
+        if CommandLine.arguments.contains("--show-settings") { SettingsWindowController.shared.show() }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        parker.unpark() // bring the Discord pop-out back on screen
+        parker.retryPendingRestores()
+        parker.savePendingForNextLaunch() // whatever didn't work is restored on the next launch
+        call.releaseAll()
+        capture.stop()
+    }
+
+    // MARK: - Main loop (every second)
+
+    private func tick() {
+        parker.retryPendingRestores() // also while the PiP is off or there's no Screen Recording permission
+        call.releaseIdle(keepAlive: hoverInside && pip.isVisible)
+        guard settings.enabled else {
+            if parker.isParked { parker.unpark() } // PiP hidden: let the pop-out be visible
+            stopCapture()
+            status = .paused
+            return
+        }
+        guard CGPreflightScreenCaptureAccess() else {
+            if parker.isParked { parker.unpark() } // no picture, so no point keeping the pop-out parked
+            stopCapture()
+            status = .needsPermission
+            return
+        }
+
+        let windows = WindowScanner.scan()
+        lastWindows = windows
+        var target: SourceWindow?
+        if let manual = manualWindowID {
+            target = windows.first { $0.id == manual }
+            if target == nil { manualWindowID = nil }
+        }
+        if target == nil { target = WindowScanner.pickPopout(windows) }
+
+        guard let target else {
+            missingTicks += 1
+            if missingTicks >= 2 || source == nil {
+                parker.forgetMissing()
+                stopCapture()
+                let discordRunning = !WindowScanner.discordPIDs().isEmpty || WindowScanner.debugTitle != nil
+                status = discordRunning ? .noPopout : .noDiscord
+            }
+            return
+        }
+        missingTicks = 0
+
+        let sizeChanged = source.map { $0.bounds.size != target.bounds.size || $0.id != target.id } ?? true
+        source = target
+
+        var startedCapture = false
+        if capture.windowID != target.id {
+            if let until = retryAfter[target.id], until > Date() { return }
+            pip.view.resetFrames()
+            pip.view.showMessage(L("Connecting to the Discord window…"))
+            captureStartedAt = Date()
+            lastFrameAt = nil
+            capture.start(windowID: target.id)
+            startedCapture = true
+            status = .connecting(target.title)
+        } else if sizeChanged {
+            capture.sourceSizeChanged(target.bounds.size)
+        }
+        if sizeChanged || startedCapture { updateAspectAndCrop() }
+        refreshDiscordInsets(target, force: sizeChanged || startedCapture)
+        pip.show()
+        updateParking(target, windows: windows)
+        updateBadge(target)
+        checkStall(target)
+        // While the mouse is over the PiP, refresh the button state every 3 s (not every second: reading goes through Discord).
+        if hoverInside, Date().timeIntervalSince(lastStateRefresh) > 3 { refreshCallState() }
+        updateHoverMuteHotKeys()
+    }
+
+    /// Keeps the pop-out where Discord still renders it (see ParkMode).
+    private func updateParking(_ target: SourceWindow, windows: [SourceWindow]) {
+        appliedParkMode = settings.parkMode
+        switch settings.parkMode {
+        case .off:
+            if parker.isParked { parker.unpark() }
+        case .edge:
+            // Never move a manually picked window or the main Discord window.
+            guard manualWindowID == nil, !WindowScanner.looksLikeMainWindow(target) else { return }
+            // Park only once the pop-out is "Stay On Top" (layer 3): otherwise the 3 pt sliver at the edge would be
+            // covered by the first window above it. We try to turn on the pop-out's pin ourselves (up to 3 attempts).
+            if parker.parkedWindowID() != target.id, target.layer == 0 {
+                let attempts = autoOnTopAttempts[target.id, default: 0]
+                if target.onScreen, attempts < 3, !autoOnTopInFlight, AXWindows.canControl(pid: target.pid) {
+                    autoOnTopAttempts[target.id] = attempts + 1
+                    autoOnTopInFlight = true
+                    call.press(.stayOnTop, popout: target) { [weak self] ok in
+                        self?.autoOnTopInFlight = false
+                        if ok { self?.autoOnTopAttempts[target.id] = 3 }
+                    }
+                }
+                return
+            }
+            parker.update(popout: target, allWindows: windows, pipDisplay: pip.targetScreen()?.displayID,
+                          preferredUUID: settings.parkScreenUUID, preferredSize: preferredPopoutSize(for: target))
+        }
+    }
+
+    // MARK: - Discord's button bars (cropped out of the picture)
+
+    private func refreshDiscordInsets(_ t: SourceWindow, force: Bool) {
+        guard settings.hideDiscordControls else {
+            insetsMeasuredAt = .distantPast // when turned back on: measure right away
+            if discordInsets != nil { discordInsets = nil; updateAspectAndCrop() }
+            return
+        }
+        if t.id != insetsWindowID {
+            insetsWindowID = t.id
+            insetsPending = true
+            insetsAttempts = 0
+            if discordInsets != nil { discordInsets = nil; updateAspectAndCrop() } // don't inherit another window's bars
+        }
+        if force || insetsMeasuredAt == .distantPast { insetsPending = true; insetsAttempts = 0; insetsMeasuredAt = Date() }
+        // Measured only on request (the bar heights don't change), so Discord's accessibility tree can shut down.
+        // While the pop-out isn't on the visible desktop, AX can't see it: don't waste attempts.
+        guard insetsPending, insetsAttempts < 10, t.onScreen else { return }
+        insetsAttempts += 1
+        // If measuring fails (the tree is still being built, the pop-out is on a desktop that isn't shown), retry next round.
+        guard let new = call.controlBarInsets(of: t) else { return }
+        insetsPending = false
+        if discordInsets.map({ abs($0.top - new.top) > 1 || abs($0.bottom - new.bottom) > 1 }) ?? true {
+            discordInsets = new
+            updateAspectAndCrop()
+        }
+    }
+
+    /// The crop actually applied: the user's crop + Discord's bars (if enabled and measured).
+    private func effectiveCrop() -> CropInsets {
+        var c = settings.crop
+        if settings.hideDiscordControls, let ins = discordInsets {
+            c.top = max(c.top, ins.top)
+            c.bottom = max(c.bottom, ins.bottom)
+        }
+        return c
+    }
+
+    /// Stretch the parked pop-out so the 16:9 camera fits between Discord's bars: the bars then fall
+    /// on the black borders, so cropping them doesn't cut into the picture.
+    private func preferredPopoutSize(for t: SourceWindow) -> CGSize? {
+        guard settings.hideDiscordControls, let ins = discordInsets else { return nil }
+        let w = max(t.bounds.width, 640)
+        let h = (w * 9 / 16).rounded() + ins.top + ins.bottom
+        return CGSize(width: w, height: min(h, 820))
+    }
+
+    // MARK: - Discord call buttons (microphone, camera, hang up)
+
+    private func refreshCallState() {
+        lastStateRefresh = Date()
+        guard let src = source, let s = call.state(of: src) else {
+            pip.view.setCallState(CallButtonsState(micMuted: nil, cameraOn: nil, canDisconnect: false))
+            return
+        }
+        pip.view.setCallState(CallButtonsState(micMuted: s.micMuted, cameraOn: s.cameraOn, streaming: s.streaming,
+                                               canDisconnect: s.canDisconnect))
+    }
+
+    /// Click in the PiP → the same click in the Discord pop-out (via Accessibility, without moving the cursor or focus).
+    private func forwardClick(_ unit: CGPoint) {
+        guard let src = source else { return }
+        guard AXWindows.canControl(pid: src.pid) else { promptAccessibilityOnce(); return }
+        let size = src.bounds.size
+        let c = effectiveCrop().clamped(to: size)
+        let p = CGPoint(x: c.left + unit.x * (size.width - c.left - c.right),
+                        y: c.top + unit.y * (size.height - c.top - c.bottom))
+        // Never forward clicks onto Discord's own control bars (share / hang up act on a single click there):
+        // the measured bars, or — while they aren't measured, e.g. in another Discord language — the top 15 %
+        // and the bottom 25 % of the window.
+        let blocked: [CGRect]
+        if let ins = discordInsets {
+            blocked = [CGRect(x: 0, y: 0, width: size.width, height: ins.top),
+                       CGRect(x: 0, y: size.height - ins.bottom, width: size.width, height: ins.bottom)]
+        } else {
+            blocked = [CGRect(x: 0, y: 0, width: size.width, height: size.height * 0.15),
+                       CGRect(x: 0, y: size.height * 0.75, width: size.width, height: size.height * 0.25)]
+        }
+        call.press(atWindowPoint: p, popout: src, blocked: blocked) { [weak self] pressed in
+            guard let self, pressed else { return }
+            self.pip.view.flashClick(at: unit)
+            self.insetsMeasuredAt = .distantPast // Discord's layout changed: measure the bars right away
+            NSLog("Discord PiP: click forwarded to Discord") // no element label: it can be a participant's name
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                MainActor.assumeIsolated { self?.refreshCallState() }
+            }
+        }
+    }
+
+    /// `automatic`: triggered by a shortcut or mouse button, not a PiP button (asks for the permission at most once per launch).
+    private func pressCallControl(_ control: DiscordCallControls.Control, automatic: Bool = false) {
+        guard let src = source else { return }
+        guard AXWindows.canControl(pid: src.pid) else {
+            if automatic { promptAccessibilityOnce() } else { requestAccessibility() }
+            return
+        }
+        call.press(control, popout: src) { [weak self] ok in
+            if !ok {
+                NSSound.beep()
+                NSLog("Discord PiP: button \(control) not found in the Discord pop-out")
+            }
+            // Discord changes the button's label after a click: refresh the display a bit later.
+            for delay in [0.3, 1.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    MainActor.assumeIsolated { self?.refreshCallState() }
+                }
+            }
+        }
+    }
+
+    private func promptAccessibilityOnce() {
+        guard !accessibilityPrompted else { NSSound.beep(); return }
+        accessibilityPrompted = true
+        requestAccessibility()
+    }
+
+    /// ⌘⇧M toggles the Discord mic only while the pointer is over the visible PiP: it is registered as an ordinary
+    /// global hotkey on hover and unregistered on exit, so nothing listens to the keyboard and outside the PiP the
+    /// shortcut reaches the frontmost app as usual. Registers the US "M" key position (what mouse utilities such as
+    /// Logitech Options+ send) and, if different, the key that types "m" in the current layout.
+    private func updateHoverMuteHotKeys() {
+        let wanted = settings.muteKeyOverPiP && hoverInside && source != nil && pip.isVisible && !settings.clickThrough
+        if wanted, hoverMuteHotKeys.isEmpty {
+            var codes = [kVK_ANSI_M]
+            if let typed = HotKeys.keyCode(typing: "m"), typed != kVK_ANSI_M { codes.append(typed) }
+            for code in codes {
+                let id = HotKeys.shared.register(keyCode: code, modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
+                    self?.pressCallControl(.mic, automatic: true)
+                }
+                if let id { hoverMuteHotKeys.append(id) }
+            }
+        } else if !wanted, !hoverMuteHotKeys.isEmpty {
+            hoverMuteHotKeys.forEach { HotKeys.shared.unregister($0) }
+            hoverMuteHotKeys.removeAll()
+        }
+    }
+
+    /// The pop-out is waiting for the user to turn on Stay On Top before it can be parked.
+    private func waitingForOnTop(_ t: SourceWindow) -> Bool {
+        settings.parkMode == .edge && manualWindowID == nil && parker.parkedWindowID() != t.id && t.layer == 0
+            && t.onScreen && !WindowScanner.looksLikeMainWindow(t)
+    }
+
+    /// Badge on the PiP when Discord is probably not sending new frames.
+    private func updateBadge(_ t: SourceWindow) {
+        notOnScreenTicks = t.onScreen ? 0 : notOnScreenTicks + 1
+        coveredTicks = (t.onScreen && WindowScanner.isCovered(t.id)) ? coveredTicks + 1 : 0
+        var text: String?
+        if notOnScreenTicks >= 2 {
+            text = "⏸ " + L("Discord pop-out is not on screen – video is frozen")
+        } else if waitingForOnTop(t) {
+            text = "📌 " + L("Turn on Stay On Top in the Pop Out so it can be parked")
+        } else if coveredTicks >= 2 {
+            text = t.layer == 0 ? "⏸ " + L("Pop-out is covered – turn on Stay On Top") : "⏸ " + L("Pop-out is covered – video is frozen")
+        }
+        pip.view.showBadge(text)
+    }
+
+    /// If no new frames arrive for a while, say so (Discord doesn't render a window that isn't visible, or rendering has stopped).
+    private func checkStall(_ target: SourceWindow) {
+        guard capture.isRunning else { return }
+        let now = Date()
+        if let last = lastFrameAt {
+            // SCK sends no new frames while the picture doesn't change (e.g. nobody has a camera on): informational only.
+            if now.timeIntervalSince(last) > 6, case .live = status { status = .stalled(target.title) }
+        } else if let started = captureStartedAt, now.timeIntervalSince(started) > 4 {
+            pip.view.showMessage(L("No video from the Discord window.") + "\n" + L("Open Help in the Discord PiP menu."))
+            status = .stalled(target.title)
+        }
+    }
+
+    private func handle(_ frame: CapturedFrame) {
+        guard let source else { return }
+        lastFrameAt = Date()
+        pip.view.display(frame, sourcePointSize: source.bounds.size, crop: effectiveCrop())
+        switch status {
+        case .live: break
+        default: status = .live(source.title)
+        }
+    }
+
+    private func captureStopped(windowID: CGWindowID, error: Error?) {
+        if let error, error.isUserStoppedCapture {
+            // The user stopped the capture from the system menu: respect that until they turn the PiP back on.
+            settings.enabled = false
+            return
+        }
+        NSLog("Discord PiP: capture of window \(windowID) stopped: \(error?.localizedDescription ?? "-")")
+        retryAfter[windowID] = Date().addingTimeInterval(3)
+        captureStartedAt = nil
+        lastFrameAt = nil
+        if let error { status = .error(error.localizedDescription) }
+        pip.view.showMessage(L("Connection to the Discord window was lost…"))
+    }
+
+    private func stopCapture() {
+        if capture.windowID != nil { capture.stop() }
+        defer { updateHoverMuteHotKeys() }
+        notOnScreenTicks = 0
+        coveredTicks = 0
+        if source != nil || pip.isVisible {
+            source = nil
+            pip.view.showBadge(nil)
+            pip.view.resetFrames()
+            pip.view.showMessage(L("Waiting for video from Discord…"))
+            pip.hide()
+        }
+        captureStartedAt = nil
+        lastFrameAt = nil
+    }
+
+    private func restartCapture() {
+        capture.stop()
+        source = nil
+        retryAfter.removeAll()
+        tick()
+    }
+
+    private func updateAspectAndCrop() {
+        guard let source else { return }
+        let size = source.bounds.size
+        let crop = effectiveCrop()
+        let c = crop.clamped(to: size)
+        let w = size.width - c.left - c.right
+        let h = size.height - c.top - c.bottom
+        if w > 0, h > 0 { pip.setAspect(w / h) }
+        pip.view.updateCrop(crop, sourcePointSize: size)
+    }
+
+    private func settingsChanged() {
+        updateHoverMuteHotKeys()
+        if appliedParkMode != nil, settings.parkMode != appliedParkMode {
+            if settings.parkMode == .off { parker.unpark() }
+            appliedParkMode = settings.parkMode
+        }
+        pip.applyAppearance()
+        if capture.fps != settings.fps {
+            capture.fps = settings.fps
+            capture.fpsChanged()
+        }
+        updateAspectAndCrop()
+        pip.layout()
+        if settings.enabled != (status != .paused) { tick() }
+    }
+
+    // MARK: - Menu bar menu
+
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        statusItem.menu = menu
+        updateStatusIcon()
+    }
+
+    private func updateStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        let symbol: String
+        switch status {
+        case .live: symbol = "pip.fill"
+        case .needsPermission, .error: symbol = "exclamationmark.triangle"
+        default: symbol = "pip"
+        }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Discord PiP")
+        image?.isTemplate = true
+        button.image = image
+        button.appearsDisabled = (status == .paused)
+        button.toolTip = "Discord PiP – \(status.text)"
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        let header = NSMenuItem(title: status.text, action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        if status == .needsPermission {
+            menu.addItem(item(L("Allow Screen Recording…"), #selector(openScreenRecordingSettings)))
+        }
+        if settings.parkMode != .off {
+            let canControl = source.map { AXWindows.canControl(pid: $0.pid) } ?? AXWindows.isTrusted
+            if !canControl {
+                menu.addItem(item("⚠︎ " + L("Allow Discord PiP to control Discord…"), #selector(requestAccessibility)))
+            } else if source != nil, let problem = parker.lastProblem {
+                let it = NSMenuItem(title: problem, action: nil, keyEquivalent: "")
+                it.isEnabled = false
+                menu.addItem(it)
+            }
+            if let src = source, src.layer == 0, parker.parkedWindowID() == src.id || waitingForOnTop(src) {
+                let it = NSMenuItem(title: "📌 " + L("In the pop-out, turn on Stay On Top (the pin)"), action: nil, keyEquivalent: "")
+                it.isEnabled = false
+                menu.addItem(it)
+            }
+        }
+        menu.addItem(.separator())
+
+        let show = item(L("Show PiP"), #selector(toggleEnabled), key: "p", modifiers: [.control, .option, .command])
+        show.state = settings.enabled ? .on : .off
+        menu.addItem(show)
+        let through = item(L("Clicks pass through the PiP"), #selector(toggleClickThrough), key: "l", modifiers: [.control, .option, .command])
+        through.state = settings.clickThrough ? .on : .off
+        menu.addItem(through)
+        menu.addItem(.separator())
+
+        // Source
+        let sourceMenu = NSMenu()
+        sourceMenu.autoenablesItems = false
+        let auto = item(L("Automatic (Discord call pop-out)"), #selector(selectAutoSource))
+        auto.state = manualWindowID == nil ? .on : .off
+        sourceMenu.addItem(auto)
+        sourceMenu.addItem(.separator())
+        let windows = WindowScanner.scan()
+        if windows.isEmpty {
+            let none = NSMenuItem(title: L("No Discord windows"), action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            sourceMenu.addItem(none)
+        }
+        for w in windows {
+            let it = item(w.menuLabel, #selector(selectSource(_:)))
+            it.representedObject = NSNumber(value: w.id)
+            if manualWindowID == w.id { it.state = .on } else if manualWindowID == nil, source?.id == w.id { it.state = .mixed }
+            sourceMenu.addItem(it)
+        }
+        menu.addItem(submenu(L("Video source"), sourceMenu))
+
+        // Pop-out window: where to keep it so Discord keeps rendering it
+        let parkMenu = NSMenu()
+        parkMenu.autoenablesItems = false
+        for mode in ParkMode.allCases {
+            let it = item(mode.label, #selector(selectParkMode(_:)))
+            it.representedObject = mode.rawValue
+            it.state = settings.parkMode == mode ? .on : .off
+            parkMenu.addItem(it)
+        }
+        parkMenu.addItem(.separator())
+        let parkNow = item(L("Park the pop-out now"), #selector(parkNow))
+        parkNow.isEnabled = autoPopout() != nil && settings.parkMode != .off
+        parkMenu.addItem(parkNow)
+        let unparkNow = item(L("Bring the pop-out back on screen"), #selector(unparkNow))
+        unparkNow.isEnabled = parker.isParked
+        parkMenu.addItem(unparkNow)
+        let screensForPark = ScreenNames.all()
+        if screensForPark.count > 1 {
+            let sm = NSMenu()
+            sm.autoenablesItems = false
+            let auto = item(L("Automatic (not the PiP screen)"), #selector(selectParkScreen(_:)))
+            auto.representedObject = ""
+            auto.state = settings.parkScreenUUID.isEmpty ? .on : .off
+            sm.addItem(auto)
+            sm.addItem(.separator())
+            for sc in screensForPark where !sc.uuid.isEmpty || NSScreen.primary?.uuidString != nil {
+                let uuid = sc.uuid.isEmpty ? (NSScreen.primary?.uuidString ?? "") : sc.uuid
+                let it = item(sc.label, #selector(selectParkScreen(_:)))
+                it.representedObject = uuid
+                it.state = settings.parkScreenUUID == uuid ? .on : .off
+                sm.addItem(it)
+            }
+            parkMenu.addItem(submenu(L("Parking screen"), sm))
+        }
+        parkMenu.addItem(.separator())
+        let hideBars = item(L("Hide Discord's controls in the PiP"), #selector(toggleHideDiscordControls))
+        hideBars.state = settings.hideDiscordControls ? .on : .off
+        parkMenu.addItem(hideBars)
+        menu.addItem(submenu(L("Discord pop-out window"), parkMenu))
+
+        // Corner
+        let cornerMenu = NSMenu()
+        cornerMenu.autoenablesItems = false
+        for c in Corner.allCases {
+            let it = item(c.label, #selector(selectCorner(_:)))
+            it.representedObject = c.rawValue
+            it.state = settings.corner == c ? .on : .off
+            cornerMenu.addItem(it)
+        }
+        menu.addItem(submenu(L("Corner"), cornerMenu))
+
+        // Size
+        let sizeMenu = NSMenu()
+        sizeMenu.autoenablesItems = false
+        for (name, w) in AppSettings.widthPresets {
+            let it = item("\(name) (\(Int(w)) pt)", #selector(selectWidth(_:)))
+            it.representedObject = NSNumber(value: w)
+            it.state = abs(settings.width - w) < 1 ? .on : .off
+            sizeMenu.addItem(it)
+        }
+        menu.addItem(submenu(L("Size"), sizeMenu))
+
+        // Screen
+        let screens = ScreenNames.all()
+        if screens.count > 1 {
+            let screenMenu = NSMenu()
+            screenMenu.autoenablesItems = false
+            let current = NSScreen.screen(withUUID: settings.screenUUID) == nil ? "" : settings.screenUUID
+            for s in screens {
+                let it = item(s.label, #selector(selectScreen(_:)))
+                it.representedObject = s.uuid
+                it.state = s.uuid == current ? .on : .off
+                screenMenu.addItem(it)
+            }
+            menu.addItem(submenu(L("Screen"), screenMenu))
+        }
+
+        // Opacity
+        let alphaMenu = NSMenu()
+        alphaMenu.autoenablesItems = false
+        for a in [1.0, 0.9, 0.75, 0.6, 0.45] {
+            let it = item("\(Int(a * 100)) %", #selector(selectOpacity(_:)))
+            it.representedObject = NSNumber(value: a)
+            it.state = abs(settings.opacity - a) < 0.01 ? .on : .off
+            alphaMenu.addItem(it)
+        }
+        menu.addItem(submenu(L("Opacity"), alphaMenu))
+
+        menu.addItem(.separator())
+        menu.addItem(item(L("Settings…"), #selector(openSettings), key: ","))
+        menu.addItem(item(L("Help"), #selector(openHelp)))
+        menu.addItem(.separator())
+        menu.addItem(item(L("Quit Discord PiP"), #selector(quit), key: "q"))
+    }
+
+    private func item(_ title: String, _ action: Selector, key: String = "", modifiers: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+        let it = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        it.target = self
+        if !key.isEmpty { it.keyEquivalentModifierMask = modifiers }
+        return it
+    }
+
+    private func submenu(_ title: String, _ sub: NSMenu) -> NSMenuItem {
+        let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        it.submenu = sub
+        return it
+    }
+
+    // MARK: - Actions
+
+    @objc private func toggleEnabled() {
+        settings.enabled.toggle()
+        tick()
+    }
+
+    @objc private func toggleHideDiscordControls() {
+        settings.hideDiscordControls.toggle()
+        insetsMeasuredAt = .distantPast
+        if let src = source { refreshDiscordInsets(src, force: true) }
+    }
+
+    @objc private func toggleClickThrough() {
+        settings.clickThrough.toggle()
+    }
+
+    @objc private func selectAutoSource() {
+        manualWindowID = nil
+        tick()
+    }
+
+    @objc private func selectSource(_ sender: NSMenuItem) {
+        guard let n = sender.representedObject as? NSNumber else { return }
+        manualWindowID = CGWindowID(n.uint32Value)
+        if !settings.enabled { settings.enabled = true }
+        tick()
+    }
+
+    @objc private func selectParkMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = ParkMode(rawValue: raw) else { return }
+        settings.parkMode = mode
+        if mode != .off, !(source.map { AXWindows.canControl(pid: $0.pid) } ?? AXWindows.isTrusted) { AXWindows.requestTrust() }
+        tick()
+    }
+
+    /// The pop-out that may be moved: picked automatically (not a manually picked source), never the main Discord window.
+    private func autoPopout() -> SourceWindow? {
+        guard manualWindowID == nil, let src = source, !WindowScanner.looksLikeMainWindow(src) else { return nil }
+        return src
+    }
+
+    @objc private func parkNow() {
+        guard let src = autoPopout() else { return }
+        if !AXWindows.canControl(pid: src.pid) { requestAccessibility(); return }
+        parker.forcePark(popout: src, allWindows: lastWindows, pipDisplay: pip.targetScreen()?.displayID,
+                         preferredUUID: settings.parkScreenUUID)
+    }
+
+    @objc private func unparkNow() {
+        parker.unpark(keepOut: true)
+    }
+
+    @objc private func selectParkScreen(_ sender: NSMenuItem) {
+        guard let uuid = sender.representedObject as? String else { return }
+        settings.parkScreenUUID = uuid
+        // move the window that is actually parked
+        if let id = parker.parkedWindowID(), let w = lastWindows.first(where: { $0.id == id }) {
+            parker.forcePark(popout: w, allWindows: lastWindows, pipDisplay: pip.targetScreen()?.displayID, preferredUUID: uuid)
+        }
+    }
+
+    @objc private func requestAccessibility() {
+        AXWindows.requestTrust()
+        AXWindows.openSettings()
+    }
+
+    @objc private func selectCorner(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let c = Corner(rawValue: raw) else { return }
+        settings.corner = c
+        settings.offsetX = AppSettings.defaultMargin
+        settings.offsetY = AppSettings.defaultMargin
+    }
+
+    @objc private func selectWidth(_ sender: NSMenuItem) {
+        guard let n = sender.representedObject as? NSNumber else { return }
+        settings.width = n.doubleValue
+        pip.collapse()
+    }
+
+    @objc private func selectScreen(_ sender: NSMenuItem) {
+        guard let uuid = sender.representedObject as? String else { return }
+        settings.screenUUID = uuid
+    }
+
+    @objc private func selectOpacity(_ sender: NSMenuItem) {
+        guard let n = sender.representedObject as? NSNumber else { return }
+        settings.opacity = n.doubleValue
+    }
+
+    /// Bring Discord to the front (like clicking its Dock icon), e.g. to mute the microphone.
+    @objc private func openDiscord() {
+        let running = NSWorkspace.shared.runningApplications.first { app in
+            if let pid = source?.pid { return app.processIdentifier == pid }
+            return app.bundleIdentifier.map(WindowScanner.discordBundleIDs.contains) ?? false
+        }
+        let url = running?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.hnc.Discord")
+        guard let url else { return }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+    }
+
+    @objc private func openSettings() {
+        SettingsWindowController.shared.show()
+    }
+
+    /// Help.html is localized (Resources/<lang>.lproj); Bundle picks the copy for the user's language.
+    @objc private func openHelp() {
+        if let url = Bundle.main.url(forResource: "Help", withExtension: "html") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openScreenRecordingSettings() {
+        CGRequestScreenCaptureAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func quit() {
+        NSApp.terminate(nil)
+    }
+}

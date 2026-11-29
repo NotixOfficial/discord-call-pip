@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discord PiP – Help</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1d1d1f; --muted:#6e6e73; --bg:#fff; --card:#f5f5f7; --accent:#0f766e; --warn:#b25000; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#f5f5f7; --muted:#a1a1a6; --bg:#1c1c1e; --card:#2c2c2e; --accent:#2dd4bf; --warn:#ffb340; } }
+  body { font: 15px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; color: var(--fg); background: var(--bg); margin: 0; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 24px 64px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 32px 0 8px; }
+  p.lead { color: var(--muted); margin-top: 0; }
+  .card { background: var(--card); border-radius: 12px; padding: 14px 18px; margin: 12px 0; }
+  .warn { border-left: 4px solid var(--warn); }
+  kbd { font: 13px "SF Mono", Menlo, monospace; background: var(--card); border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent); border-radius: 5px; padding: 1px 6px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { text-align: left; padding: 6px 8px; border-bottom: 1px solid color-mix(in srgb, var(--muted) 25%, transparent); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  ol li, ul li { margin: 4px 0; }
+  code { font: 13px "SF Mono", Menlo, monospace; }
+</style>
+</head>
+<body>
+<main>
+<h1>Discord PiP</h1>
+<p class="lead">Your Discord call's cameras in a small window in the top-right corner, on every desktop and over full-screen apps.</p>
+
+<h2>How it works</h2>
+<p>Discord doesn't give other apps access to call video, so Discord PiP works like a mirror. It captures (mirrors) Discord's <b>Pop Out</b> call window and shows it in its own window, which never takes focus; nothing is saved. It doesn't modify Discord or use your account, token or Discord's API, and nothing leaves your Mac. Not endorsed by Discord; use at your own risk.</p>
+
+<h2>First launch (once)</h2>
+<ol>
+  <li><b>Screen Recording:</b> System Settings → Privacy &amp; Security → <i>Screen &amp; System Audio Recording</i> (on macOS 14: <i>Screen Recording</i>) → turn on <b>Discord PiP</b>. If macOS offers <i>Quit &amp; Reopen</i>, accept.</li>
+  <li><b>Controlling Discord:</b> Discord PiP moves the Pop Out and presses Discord's buttons (Discord only, never other apps).
+    <ul>
+      <li>On macOS 26/27: Privacy &amp; Security → <i>System &amp; App Protection Override</i> → <b>Discord PiP</b>. Allowing it to control only <b>Discord</b>, “At Any Time”, is enough.</li>
+      <li>On macOS 14/15: Privacy &amp; Security → <i>Accessibility</i> → <b>Discord PiP</b>.</li>
+    </ul>
+    In the default parking mode, the menu shows <i>Allow Discord PiP to control Discord…</i> while this permission is missing. That item opens the right pane.</li>
+</ol>
+
+<h2>In every call</h2>
+<ol>
+  <li>In the Discord call, click <b>Pop Out</b> (the arrow above the cameras).</li>
+  <li>The PiP appears in the top-right corner. Discord PiP turns on the Pop Out's <b>Stay On Top</b> (the pin) and parks the Pop Out at the edge of the screen (see below). If that doesn't work, the PiP shows a <b>📌 Stay On Top</b> hint: click the pin in the Pop Out.</li>
+  <li>When you close the Pop Out or leave the call, the PiP disappears.</li>
+</ol>
+
+<h2>Keeping the picture live</h2>
+<div class="card warn">Discord stops painting the Pop Out as soon as macOS thinks the window can't be seen: when it's on another desktop, fully covered or minimized to the Dock. The PiP then shows the last frame with a <b>⏸</b> badge. After about 30 seconds with no visible Discord window, Discord also stops receiving video. That's why Discord PiP keeps the Pop Out where Discord still paints it. Choose the mode in the <b>Discord pop-out window</b> menu:</div>
+<table>
+  <tr><th>Mode</th><th>What it does</th><th>When the picture freezes</th></tr>
+  <tr><td><b>Park the pop-out at the screen edge</b> (default)</td><td>The Pop Out (with Stay On Top on) moves to the outer edge of a monitor (another one than the PiP's, if you have more than one), and only a 3 pt strip stays visible. Choose the monitor in the menu under <i>Discord pop-out window → Parking screen</i>. Pick one where you don't switch desktops.</td><td>When you switch desktops on <i>that</i> monitor.</td></tr>
+  <tr><td><b>Don't move the pop-out</b></td><td>The Pop Out stays where you put it.</td><td>Whenever you can't see it.</td></tr>
+</table>
+<p><b>To keep the picture live even when you switch desktops on the monitor with the Pop Out:</b> right-click Discord in the Dock → Options → Assign To → <b>All Desktops</b>. The Pop Out (and Discord's main window) then appears on every desktop of that monitor. A full-screen app opens in a desktop of its own, so it can still pause the picture.</p>
+<p>Badges on the PiP: <b>“not on screen”</b> means the Pop Out is on another desktop or in the Dock. <b>“Covered”</b> means some window is over it (turn on Stay On Top). <b>Bring the pop-out back on screen</b> in the menu puts the Pop Out back where it was, and so do hiding the PiP and quitting the app. If you drag the Pop Out back onto the screen yourself, it stays there until you choose <b>Park the pop-out now</b> or the app restarts.</p>
+
+<h2>Streaming (Go Live / screen sharing)</h2>
+<p><b>Respect other people's privacy:</b> the PiP shows other participants' camera video. If you share your entire screen, stream or record it, their video goes along, so ask them first; Discord's Terms and local law apply.</p>
+<p>The PiP is included in your stream when you share your <b>entire screen</b>. If you share only one window or app, the PiP isn't visible. If you see your own stream inside the PiP (a picture in a picture in a picture…), stop watching your own stream in Discord, or crop it out in Settings.</p>
+<p>The PiP's share button needs two separate clicks, because Discord's “Share Your Screen” immediately shares the last screen or window you picked, without asking. To pick a different source, start the share in Discord. A click inside the picture is never passed to Discord's own control bars and never presses its share, hang-up or unpin buttons. Use the PiP's buttons for those.</p>
+
+<h2>Controls</h2>
+<table>
+  <tr><td>Drag the PiP</td><td>moves it (it snaps to the nearest corner, and you can drag it to another monitor)</td></tr>
+  <tr><td>Edge or the handle in the corner</td><td>resizes it (the aspect ratio is kept)</td></tr>
+  <tr><td>Scroll wheel / trackpad pinch</td><td>resizes it</td></tr>
+  <tr><td>Click</td><td>sends the same click to Discord's Pop Out (for example, on a participant: focus them, or go back). It's sent after half a second so it isn't confused with a double-click, and a brief ring shows where it landed.</td></tr>
+  <tr><td>Double-click</td><td>enlarges the PiP, or returns it to your size. Resizing while it's small changes your size, and resizing while it's enlarged changes only the enlarged size. Both are remembered.</td></tr>
+  <tr><td><kbd>⌘⇧M</kbd> or the mouse's “Back” button while the pointer is over the PiP</td><td>turns the Discord microphone on or off. A mouse button mapped to <kbd>⌘⇧M</kbd> (for example in Logitech Options+) works too. The shortcut exists only while the pointer is over the PiP; outside it, nothing changes. No keyboard monitoring and no extra permission.</td></tr>
+  <tr><td>Buttons at the top left (on hover)</td><td>hide · clicks pass through the PiP · settings · open Discord</td></tr>
+  <tr><td>Buttons at the bottom (on hover)</td><td>🎤 microphone · 📷 camera · 🖥 screen share · 📞 end call. Sharing and ending the call need two clicks, because Discord's “Share Your Screen” immediately shares the last screen or window you picked. While you're sharing, the button is red and one click stops it. A red microphone or camera means it's off. These buttons work through Discord's buttons in the Pop Out, so Discord must be in English.</td></tr>
+  <tr><td><kbd>⌃⌥⌘P</kbd></td><td>shows or hides the PiP</td></tr>
+  <tr><td><kbd>⌃⌥⌘L</kbd></td><td>clicks pass through the PiP (the PiP then almost disappears while the pointer is over it)</td></tr>
+</table>
+<p><b>Discord's controls in the picture:</b> <i>Hide Discord's controls in the PiP</i> is on (menu → Discord pop-out window). It crops Discord's top and bottom button bars out of the PiP and makes the parked Pop Out taller, so the bars fall on the black borders instead of covering the cameras. For the microphone, camera, screen sharing and hanging up, use the buttons in the PiP.</p>
+<p><b>Settings…</b> (in the menu bar menu) has the corner, screen, width, opacity, corner radius, cropping of the Discord window's edges (the 24 pt title bar is cropped by default), the Pop Out mode and parking screen, <kbd>⌘⇧M</kbd> over the PiP, frames per second, “Above everything” (also over full-screen video) and launch at login.</p>
+
+<h2>Troubleshooting</h2>
+<ul>
+  <li><b>The PiP doesn't appear:</b> check the status in the menu. If it needs Screen Recording permission, grant it as in step 1. If it's waiting for the Discord pop-out, open Pop Out in the call. If the PiP is hidden, press <kbd>⌃⌥⌘P</kbd>.</li>
+  <li><b>The PiP is black:</b> if Streamer Mode with content protection is on in Discord, macOS won't let Discord's windows be captured.</li>
+  <li><b>The picture is frozen:</b> read the badge on the PiP and the “Keeping the picture live” section.</li>
+  <li><b>You can't see the Pop Out:</b> menu → Discord pop-out window → <i>Bring the pop-out back on screen</i>, or quit Discord PiP.</li>
+  <li><b>There are no buttons at the bottom, or you hear a beep:</b> Discord must be in English, and Discord PiP needs the permission from step 2. A beep means Discord's button wasn't found.</li>
+  <li><b><kbd>⌘⇧M</kbd> doesn't work over the PiP:</b> check the setting under Settings → Behavior, that click-through is off and that the pointer is over the PiP. Another app may already use ⌘⇧M as a global shortcut.</li>
+  <li><b>Discord isn't in English:</b> the PiP and parking still work, but the buttons at the bottom don't appear. Turn on Stay On Top yourself and crop Discord's bars in Settings. Clicks on Discord's own control bars inside the picture are ignored.</li>
+  <li><b>The PiP is hidden behind full-screen video:</b> in Settings, turn on “Above everything” (the PiP then also covers menus).</li>
+  <li><b>Screen recording icon in the menu bar:</b> that's how macOS shows that Discord PiP is capturing the Discord window. It's normal while the PiP is running.</li>
+</ul>
+
+<h2>Uninstall</h2>
+<p>If you turned on <i>Launch at login</i>, turn it off in Settings first. Then choose menu → <i>Quit Discord PiP</i> and delete <code>/Applications/Discord PiP.app</code>. Optionally, remove the permissions in Privacy &amp; Security.</p>
+<p class="lead">Discord PiP is an unofficial open-source app by Dragan Gavrić. It is not affiliated with or endorsed by Discord Inc. MIT License, provided “as is”.</p>
+</main>
+</body>
+</html>
