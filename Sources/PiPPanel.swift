@@ -562,11 +562,15 @@ final class PiPView: NSView {
         addTrackingArea(area)
         trackingArea = area
         // After moving/resizing or hiding, mouseExited can be skipped: sync with the actual mouse position.
-        if case .none = dragMode, let window {
-            let inside = window.isVisible && !window.ignoresMouseEvents
-                && bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
-            setControlsVisible(inside)
-        }
+        syncHoverWithMouse()
+    }
+
+    /// Shows or hides the buttons according to the actual mouse position (mouseExited can be skipped).
+    func syncHoverWithMouse() {
+        guard case .none = dragMode, let window else { return }
+        let inside = window.isVisible && !window.ignoresMouseEvents
+            && bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        setControlsVisible(inside)
     }
 
     override func mouseEntered(with event: NSEvent) { setControlsVisible(true) }

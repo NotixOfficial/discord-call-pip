@@ -58,6 +58,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hoverInside = false
     private var hoverWork: DispatchWorkItem?
     private var lastStateRefresh = Date.distantPast
+    private var warmUpRefreshScheduled = false
+    /// Pending pop-out restores are retried every 5 s, and right after a desktop or display change (that is when AX
+    /// can see the window again).
+    private var restoreRetryCountdown = 0
+    private var restoreFastRetries = 0
     /// Automatic paths (⌘⇧M, click, hover) open the permission settings at most once per launch.
     private var accessibilityPrompted = false
     /// Measured Discord bars (top/bottom) in the pop-out; kept until they're measured again.
@@ -107,8 +112,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Short delay: a mouse just passing over the PiP doesn't wake Discord's accessibility tree.
             let work = DispatchWorkItem { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.hoverInside, let src = self.source else { return }
-                    self.call.prepare(pid: src.pid) // tree ready for the buttons
+                    guard let self, self.hoverInside, self.source != nil else { return }
+                    // Turns Discord's tree on for the buttons, but only if the pop-out can be reached (not on a desktop
+                    // that isn't shown).
                     self.refreshCallState()
                 }
             }
@@ -124,12 +130,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.pip.layout() }
+            MainActor.assumeIsolated { self?.pip.layout(); self?.restoreFastRetries = 3 }
         })
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.restartCapture() }
+            MainActor.assumeIsolated { self?.restartCapture(); self?.restoreFastRetries = 3 }
+        })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.restoreFastRetries = 3 }
         })
 
 
@@ -140,6 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        t.tolerance = 0.1 // lets macOS combine this wakeup with others
         RunLoop.main.add(t, forMode: .common)
         scanTimer = t
         tick()
@@ -157,7 +169,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Main loop (every second)
 
     private func tick() {
-        parker.retryPendingRestores() // also while the PiP is off or there's no Screen Recording permission
+        retryPendingRestoresIfDue() // also while the PiP is off or there's no Screen Recording permission
+        if hoverInside { pip.view.syncHoverWithMouse() } // a missed mouseExited must not keep Discord's tree on
         call.releaseIdle(keepAlive: hoverInside && pip.isVisible)
         guard settings.enabled else {
             if parker.isParked { parker.unpark() } // PiP hidden: let the pop-out be visible
@@ -220,6 +233,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateHoverMuteHotKeys()
     }
 
+    /// A restore can only succeed once the pop-out's desktop is shown, so it isn't retried (with AX calls into
+    /// Discord) every second: every 5 s, and on each of the 3 ticks after a desktop, display or wake change.
+    private func retryPendingRestoresIfDue() {
+        guard parker.hasPendingRestore else { restoreRetryCountdown = 0; restoreFastRetries = 0; return }
+        restoreRetryCountdown -= 1
+        if restoreFastRetries > 0 { restoreFastRetries -= 1 } else if restoreRetryCountdown > 0 { return }
+        restoreRetryCountdown = 5
+        parker.retryPendingRestores()
+    }
+
     /// Keeps the pop-out where Discord still renders it (see ParkMode).
     private func updateParking(_ target: SourceWindow, windows: [SourceWindow]) {
         appliedParkMode = settings.parkMode
@@ -270,6 +293,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // If measuring fails (the tree is still being built, the pop-out is on a desktop that isn't shown), retry next round.
         guard let new = call.controlBarInsets(of: t) else { return }
         insetsPending = false
+        parkingLog.notice("""
+            bars measured in pop-out \(t.id, privacy: .public) (\(Int(t.bounds.width), privacy: .public)x\(Int(t.bounds.height), privacy: .public) pt, \
+            attempt \(self.insetsAttempts, privacy: .public)): top \(Int(new.top), privacy: .public), bottom \(Int(new.bottom), privacy: .public)
+            """)
         if discordInsets.map({ abs($0.top - new.top) > 1 || abs($0.bottom - new.bottom) > 1 }) ?? true {
             discordInsets = new
             updateAspectAndCrop()
@@ -299,7 +326,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshCallState() {
         lastStateRefresh = Date()
-        guard let src = source, let s = call.state(of: src) else {
+        let s = source.flatMap { call.state(of: $0) }
+        // The tree was just turned on and Electron is still building it: look again shortly, so the buttons appear as
+        // soon as they exist instead of at the next refresh 3-4 s later.
+        if s?.micMuted == nil, hoverInside, !warmUpRefreshScheduled, let src = source, call.isWarmingUp(pid: src.pid) {
+            warmUpRefreshScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.warmUpRefreshScheduled = false
+                    if self.hoverInside { self.refreshCallState() }
+                }
+            }
+        }
+        guard let s else {
             pip.view.setCallState(CallButtonsState(micMuted: nil, cameraOn: nil, canDisconnect: false))
             return
         }

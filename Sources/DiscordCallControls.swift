@@ -61,6 +61,9 @@ final class DiscordCallControls {
         return Date().timeIntervalSince(t) < Self.warmUp
     }
 
+    /// The tree was just turned on and Electron is probably still building it.
+    func isWarmingUp(pid: pid_t) -> Bool { warmingUp(pid) }
+
     /// Called every second: turns off a tree that isn't in use (except while the mouse is over the PiP).
     func releaseIdle(keepAlive: Bool) {
         let now = Date()
@@ -225,9 +228,9 @@ final class DiscordCallControls {
     /// 24 pt title bar), measured from the positions of known buttons. The bar heights don't depend on the
     /// participant layout, so they don't change when you focus on someone. nil = buttons not found (yet).
     func controlBarInsets(of popout: SourceWindow) -> (top: CGFloat, bottom: CGFloat)? {
-        guard AXWindows.canControl(pid: popout.pid) else { return nil }
-        prepare(pid: popout.pid)
-        guard let window = AXWindows.element(for: popout), let wf = AXWindows.frame(window), wf.height > 100 else { return nil }
+        guard AXWindows.canControl(pid: popout.pid),
+              let window = AXWindows.element(for: popout), let wf = AXWindows.frame(window), wf.height > 100 else { return nil }
+        prepare(pid: popout.pid) // only once the window can be reached (finding it doesn't need the tree)
         var topEdge: CGFloat = 0, bottomEdge = wf.height, bottomFound = 0
         var queue: [AXUIElement] = [window]
         var visited = 0
@@ -270,8 +273,10 @@ final class DiscordCallControls {
     /// All buttons in the pop-out window: (lowercased label, element). nil = no permission or no window.
     private func buttons(of popout: SourceWindow) -> [(label: String, element: AXUIElement)]? {
         guard AXWindows.canControl(pid: popout.pid) else { return nil }
-        prepare(pid: popout.pid)
+        // Finding the window doesn't need the tree. If it can't be reached (e.g. it's on a desktop that isn't shown),
+        // don't wake Discord's tree for nothing.
         guard let window = AXWindows.element(for: popout) else { return nil }
+        prepare(pid: popout.pid)
         var result: [(String, AXUIElement)] = []
         var queue: [AXUIElement] = [window]
         var visited = 0

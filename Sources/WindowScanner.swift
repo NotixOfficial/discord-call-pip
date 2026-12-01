@@ -42,80 +42,138 @@ enum WindowScanner {
         return discordBundleIDs.contains(bundle)
     }
 
+    // MARK: - Discord's processes
+
+    /// Discord's pids, cached. Walking NSWorkspace.runningApplications and reading every bundleIdentifier costs a
+    /// synchronous call to launchservicesd per running app (~5 ms per second with ~130 apps, plus as much in
+    /// launchservicesd), so the pids are looked up again only after an app launches or quits, and at least every 30 s.
+    private static var cachedPIDs: Set<pid_t>?
+    private static var cachedPIDsAt = Date.distantPast
+    private static var launchObservers: [NSObjectProtocol] = []
+
     static func discordPIDs() -> Set<pid_t> {
-        var pids = Set<pid_t>()
-        for app in NSWorkspace.shared.runningApplications {
-            if let b = app.bundleIdentifier, discordBundleIDs.contains(b) { pids.insert(app.processIdentifier) }
+        if launchObservers.isEmpty {
+            let nc = NSWorkspace.shared.notificationCenter
+            for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+                launchObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { _ in cachedPIDs = nil })
+            }
         }
+        if let cached = cachedPIDs, Date().timeIntervalSince(cachedPIDsAt) < 30 { return cached }
+        var pids = Set<pid_t>()
+        for bundleID in discordBundleIDs {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
+                pids.insert(app.processIdentifier)
+            }
+        }
+        cachedPIDs = pids
+        cachedPIDsAt = Date()
         return pids
     }
+
+    // MARK: - Windows
+
+    /// Owner pid of every window seen in the previous scan. A window's owner never changes and window IDs aren't
+    /// reused, so other apps' windows are described only once, when they appear.
+    private static var ownerOfWindow: [CGWindowID: pid_t] = [:]
 
     /// All "real" Discord windows (normal window layers, reasonable size), including those on other Spaces.
     /// Window titles are visible only with the Screen Recording permission.
     static func scan() -> [SourceWindow] {
-        let pids = discordPIDs()
-        let debug = debugTitle
-        if pids.isEmpty && debug == nil { return [] }
-        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return []
+        scan(ownerPIDs: discordPIDs(), debug: debugTitle)
+    }
+
+    /// `ownerPIDs`: the apps whose windows are candidates. `debug`: test build only, any window whose title contains it.
+    /// Instead of describing all ~350 windows every second (CGWindowListCopyWindowInfo: ~8 ms of WindowServer time and
+    /// ~2 ms here), lists only the window IDs and describes the new windows plus the candidates' windows.
+    static func scan(ownerPIDs pids: Set<pid_t>, debug: String?) -> [SourceWindow] {
+        if pids.isEmpty && debug == nil { ownerOfWindow.removeAll(); return [] }
+        guard let idList = DPWindowListCopyIDs([.optionAll, .excludeDesktopElements]) else { return [] }
+        let count = CFArrayGetCount(idList)
+        var owners: [CGWindowID: pid_t] = [:]
+        owners.reserveCapacity(count)
+        var toDescribe: [CGWindowID] = []
+        for i in 0..<count {
+            let id = DPWindowListIDAtIndex(idList, i)
+            if let pid = ownerOfWindow[id] {
+                owners[id] = pid
+                // A candidate's frame, title or desktop can change, so its windows are described every time. In the test
+                // build any window can match by title (which can change), so all of them are.
+                if pids.contains(pid) || debug != nil { toDescribe.append(id) }
+            } else {
+                toDescribe.append(id) // new window
+            }
         }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
         var result: [SourceWindow] = []
-        for info in list {
-            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
-            let pid = pidNum.int32Value
-            if pid == ownPID { continue }
-            let isDiscord = pids.contains(pid)
-            guard isDiscord || debug != nil else { continue } // other apps' window titles are never read
-            let title = info[kCGWindowName as String] as? String ?? ""
-            let isDebug = debug.map { !title.isEmpty && title.localizedCaseInsensitiveContains($0) } ?? false
-            guard isDiscord || isDebug else { continue }
-            // 0 = normal window, 3 = Discord "Stay On Top" (Electron .floating); the rest are system layers.
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-            guard (0...8).contains(layer) else { continue }
-            guard let idNum = info[kCGWindowNumber as String] as? NSNumber,
-                  let bd = info[kCGWindowBounds as String],
-                  let bounds = CGRect(dictionaryRepresentation: bd as! CFDictionary) else { continue }
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            guard alpha > 0.01, bounds.width >= 160, bounds.height >= 100 else { continue }
-            result.append(SourceWindow(
-                id: CGWindowID(idNum.uint32Value),
-                pid: pid,
-                appName: info[kCGWindowOwnerName as String] as? String ?? "",
-                title: title,
-                bounds: bounds,
-                onScreen: (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false,
-                layer: layer
-            ))
+        let described: CFArray? = toDescribe.isEmpty ? nil
+            : toDescribe.withUnsafeBufferPointer { DPWindowListCopyDescriptions($0.baseAddress!, $0.count) }
+        if let descriptions = described as NSArray? {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            for case let info as NSDictionary in descriptions { // same order as toDescribe (front to back)
+                guard let pidNum = info.object(forKey: kCGWindowOwnerPID) as? NSNumber,
+                      let idNum = info.object(forKey: kCGWindowNumber) as? NSNumber else { continue }
+                let pid = pidNum.int32Value
+                owners[CGWindowID(idNum.uint32Value)] = pid
+                if pid == ownPID { continue }
+                if let w = sourceWindow(info, pid: pid, isCandidate: pids.contains(pid), debug: debug) { result.append(w) }
+            }
         }
+        ownerOfWindow = owners
         return result
+    }
+
+    /// A window description → SourceWindow, if it's acceptable as a source.
+    private static func sourceWindow(_ info: NSDictionary, pid: pid_t, isCandidate: Bool, debug: String?) -> SourceWindow? {
+        guard isCandidate || debug != nil else { return nil } // other apps' window titles are never read
+        let title = info.object(forKey: kCGWindowName) as? String ?? ""
+        let isDebug = debug.map { !title.isEmpty && title.localizedCaseInsensitiveContains($0) } ?? false
+        guard isCandidate || isDebug else { return nil }
+        // 0 = normal window, 3 = Discord "Stay On Top" (Electron .floating); the rest are system layers.
+        let layer = (info.object(forKey: kCGWindowLayer) as? NSNumber)?.intValue ?? -1
+        guard (0...8).contains(layer) else { return nil }
+        guard let idNum = info.object(forKey: kCGWindowNumber) as? NSNumber,
+              let bd = info.object(forKey: kCGWindowBounds),
+              let bounds = CGRect(dictionaryRepresentation: bd as! CFDictionary) else { return nil }
+        let alpha = (info.object(forKey: kCGWindowAlpha) as? NSNumber)?.doubleValue ?? 1
+        guard alpha > 0.01, bounds.width >= 160, bounds.height >= 100 else { return nil }
+        return SourceWindow(
+            id: CGWindowID(idNum.uint32Value),
+            pid: pid,
+            appName: info.object(forKey: kCGWindowOwnerName) as? String ?? "",
+            title: title,
+            bounds: bounds,
+            onScreen: (info.object(forKey: kCGWindowIsOnscreen) as? NSNumber)?.boolValue ?? false,
+            layer: layer
+        )
     }
 
     /// Current frame of a single window (nil if it no longer exists).
     static func bounds(of id: CGWindowID) -> CGRect? {
-        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
-              let info = list.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }),
-              let bd = info[kCGWindowBounds as String] else { return nil }
-        return CGRect(dictionaryRepresentation: bd as! CFDictionary)
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as NSArray? else { return nil }
+        for case let info as NSDictionary in list {
+            guard (info.object(forKey: kCGWindowNumber) as? NSNumber)?.uint32Value == id,
+                  let bd = info.object(forKey: kCGWindowBounds) else { continue }
+            return CGRect(dictionaryRepresentation: bd as! CFDictionary)
+        }
+        return nil
     }
 
     /// Rough estimate of whether the on-screen part of the window is completely covered by opaque windows above
     /// it (Discord then stops rendering it). Only looks at normal and floating windows of other apps.
     static func isCovered(_ id: CGWindowID) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as NSArray? else {
             return false
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var above: [CGRect] = []
         var target: CGRect?
-        for info in list { // from topmost to bottommost
-            guard let idNum = info[kCGWindowNumber as String] as? NSNumber,
-                  let bd = info[kCGWindowBounds as String],
+        for case let info as NSDictionary in list { // from topmost to bottommost
+            guard let idNum = info.object(forKey: kCGWindowNumber) as? NSNumber,
+                  let bd = info.object(forKey: kCGWindowBounds),
                   let b = CGRect(dictionaryRepresentation: bd as! CFDictionary) else { continue }
             if CGWindowID(idNum.uint32Value) == id { target = b; break }
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let layer = (info.object(forKey: kCGWindowLayer) as? NSNumber)?.intValue ?? -1
+            let alpha = (info.object(forKey: kCGWindowAlpha) as? NSNumber)?.doubleValue ?? 1
+            let pid = (info.object(forKey: kCGWindowOwnerPID) as? NSNumber)?.int32Value ?? 0
             guard (0...8).contains(layer), alpha >= 0.99, pid != ownPID else { continue }
             above.append(b)
         }

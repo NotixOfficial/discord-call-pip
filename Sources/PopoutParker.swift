@@ -1,5 +1,10 @@
 import AppKit
 import ApplicationServices
+import os
+
+/// Parking and bar-measurement events, readable in the unified log (numbers only, no names):
+/// log stream --predicate 'subsystem == "com.dragangavric.discordpip"'
+let parkingLog = Logger(subsystem: "com.dragangavric.discordpip", category: "parking")
 
 /// Other apps' windows via the Accessibility API (requires the "Accessibility" permission in Privacy & Security).
 @MainActor
@@ -160,7 +165,6 @@ final class PopoutParker {
     /// (e.g. taller, so Discord's bars fall onto the black borders), nil = keep the size.
     func update(popout: SourceWindow, allWindows: [SourceWindow], pipDisplay: CGDirectDisplayID?, preferredUUID: String,
                 preferredSize: CGSize? = nil) {
-        retryPendingRestores()
         if tookOut.contains(popout.id) { return }
         if let p = pending[popout.id], p.keepOut { return } // waiting to be moved back on screen
 
@@ -230,7 +234,8 @@ final class PopoutParker {
         }
     }
 
-    /// Tries to restore all waiting windows (called every second, even while the PiP is off).
+    /// Tries to restore all waiting windows (AppDelegate calls it every few seconds and after desktop changes, even while
+    /// the PiP is off).
     func retryPendingRestores() {
         guard !pending.isEmpty else { return }
         for (id, entry) in pending {
@@ -313,8 +318,12 @@ final class PopoutParker {
                                width: popout.bounds.width, height: popout.bounds.height)
         }
         AXWindows.setFrame(e, pid: popout.pid, target)
-        NSLog("Discord PiP: pop-out \(popout.id) parked on display \(displayID): \(NSStringFromRect(target))")
         let actual = AXWindows.frame(e) ?? target
+        parkingLog.notice("""
+            pop-out \(popout.id, privacy: .public) parked on display \(displayID, privacy: .public): \
+            was \(NSStringFromRect(popout.bounds), privacy: .public), requested \(NSStringFromRect(target), privacy: .public), \
+            got \(NSStringFromRect(actual), privacy: .public)
+            """)
         parked = (Record(id: popout.id, pid: popout.pid, original: restoreTo), actual)
         appliedPreferred = size
         lastSeenMoved = nil
