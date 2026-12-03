@@ -14,7 +14,8 @@
 - **Mute over the PiP.** ⌘⇧M, or a mouse button mapped to it, toggles your mic while the pointer is over the PiP. Everywhere else the shortcut works as before. No keyboard monitoring.
 - **Clean picture.** Discord's title bar and button bars are cropped out, and you can crop more in Settings.
 - **Easy to move and resize.** Drag it (it snaps to corners), resize from an edge, the corner handle, the scroll wheel or a pinch, and double-click to toggle a larger size.
-- **Global shortcuts:** ⌃⌥⌘P shows or hides the PiP, ⌃⌥⌘L turns click-through on or off.
+- **Discord stays one click away.** Switching to Discord from another app (its Dock icon, ⌘-Tab) or with the PiP's Discord button takes you to Discord's main window, on whatever desktop it is, not to the parked Pop Out.
+- **Global shortcuts:** ⌃⌥⌘P shows or hides the PiP (it's shown again at every launch), ⌃⌥⌘L turns click-through on or off.
 - **Native and local.** A Swift/AppKit menu bar app (universal binary) with no network access and no Discord account or token.
 
 ## How it works
@@ -22,7 +23,7 @@
 Discord doesn't let other apps access call video, so Discord PiP works like a mirror:
 
 1. **Mirror.** It finds Discord's call Pop Out window, captures it with Apple's **ScreenCaptureKit** and shows the frames in its own borderless panel. Discord itself is not modified.
-2. **Keeping Discord painting.** Discord (an Electron app with background throttling) stops painting a window as soon as macOS considers it hidden: when it's on another desktop, fully covered (even by Discord's own main window) or minimized to the Dock. After about 30 seconds with no visible Discord window, Discord also stops receiving video. So Discord PiP turns on the Pop Out's **Stay On Top** and **parks** it at an *outer* screen edge (one that doesn't border another display), with only a 3 pt strip visible. macOS still treats the window as visible, Discord keeps painting it, and ScreenCaptureKit captures the whole window. Stay On Top is required because without it, the first window that overlaps the strip would cover it. When you hide the PiP or quit, the Pop Out goes back where it was.
+2. **Keeping Discord painting.** Discord (an Electron app with background throttling) stops painting a window as soon as macOS considers it hidden: when it's on another desktop, fully covered (even by Discord's own main window) or minimized to the Dock. After about 30 seconds with no visible Discord window, Discord also stops receiving video. So Discord PiP turns on the Pop Out's **Stay On Top** and **parks** it at an *outer* screen edge (one that doesn't border another display), with only a 3 pt strip visible. macOS still treats the window as visible, Discord keeps painting it, and ScreenCaptureKit captures the whole window. Stay On Top is required because without it, the first window that overlaps the strip would cover it. When you hide the PiP or quit, the Pop Out goes back where it was. Because macOS counts the parked Pop Out as a visible Discord window, switching to Discord from another app (Dock icon, ⌘-Tab) would leave the focus in the parked Pop Out and stay on the current desktop, so Discord PiP then brings Discord's main window to the front, the way choosing it in Discord's Window menu does (which also switches to its desktop).
 3. **Controls.** The call buttons, click forwarding and Stay On Top use the macOS **Accessibility API** to press Discord's *own* buttons in the Pop Out (Discord only; the app refuses to control any other app). This works even while the Pop Out is parked off-screen. Discord's accessibility tree costs Discord CPU time (5 to 13 percentage points in our tests), so Discord PiP turns it on only when needed and off after 20 seconds of inactivity.
 4. **Local only.** There is no networking code, no Discord API, account or token, and no telemetry. Frames stay in memory, and nothing leaves your Mac.
 
@@ -56,7 +57,7 @@ Discord PiP needs two permissions, and it uses both only for Discord's windows.
 | Permission | System Settings → Privacy & Security | Used for |
 |---|---|---|
 | **Screen Recording** | *Screen & System Audio Recording* (on macOS 14: *Screen Recording*) | Capturing Discord's Pop Out window. Without it, there is nothing to show. |
-| **Accessibility** | macOS 26/27: *System & App Protection Override*. You can limit it to controlling only **Discord** ("At Any Time").<br>macOS 14/15: *Accessibility* | Parking the Pop Out, turning on Stay On Top, the call buttons, click forwarding and measuring Discord's control bars |
+| **Accessibility** | macOS 26/27: *System & App Protection Override*. You can limit it to controlling only **Discord** ("At Any Time").<br>macOS 14/15: *Accessibility* | Parking the Pop Out, turning on Stay On Top, the call buttons, click forwarding, measuring Discord's control bars and bringing Discord's main window to the front when you switch to Discord |
 
 - macOS asks for Screen Recording on first launch. If it offers **Quit & Reopen**, accept.
 - When a permission is missing, the menu offers *Allow Screen Recording…* or (while parking is on) *Allow Discord PiP to control Discord…*. Each one opens the right settings pane.
@@ -89,7 +90,7 @@ Hover over the PiP to show its buttons:
 
 | Shortcut | Action |
 |---|---|
-| ⌃⌥⌘P | Show or hide the PiP. Hiding it also puts the Pop Out back on screen. |
+| ⌃⌥⌘P | Show or hide the PiP. Hiding it also puts the Pop Out back on screen. A hidden PiP is shown again the next time Discord PiP starts. |
 | ⌃⌥⌘L | Turn click-through on or off. While it's on, clicks go to the window below, the PiP almost disappears when the pointer is over it, and its buttons can't be used. |
 | ⌘⇧M (pointer over the PiP) | Turn your Discord mic on or off. |
 
@@ -127,13 +128,15 @@ The **Settings** window has:
 - **Discord updates** can rename buttons or change how they behave (for example, "Share Your Screen" sharing immediately). The label-based features may then need an update.
 - **No virtual display, by design.** Parking the Pop Out on an invisible virtual display would avoid desktop switches, but adding a display can make macOS reset the resolution and arrangement of the real monitors, so it isn't used.
 - **Content protection.** If Discord hides its windows from screen capture (Streamer Mode with content protection), the PiP stays black.
+- **Going to Discord's main window** works when you switch to Discord from another app. If Discord is already the active app, clicking its Dock icon again doesn't tell Discord PiP anything; use the PiP's Discord button. It also needs Discord's main window to be open (on any desktop) or minimized. When macOS brings Discord back to the front by itself (after you unlock the screen, or when the app in front quits or is hidden), the main window is left as it was, and so it is when you ⌥-click Discord in the Dock, switch to it from a Discord PiP window (such as Settings), or switch to it within a second of changing desktops.
+- **Mission Control shows the parked Pop Out.** While Mission Control (or App Exposé) is open, the parked Pop Out appears in it as a smaller window on screen, and it goes back to its spot when Mission Control closes. Discord PiP leaves it alone meanwhile, and the PiP keeps its picture size (with *Video source* set to *Automatic*). If Mission Control stays open for more than 10 seconds, the Pop Out counts as taken out until it's back in its spot.
 
 ## Privacy and security
 
 - **No network access.** The app contains no networking code, collects no data, and doesn't use any Discord account, token or API. Frames are kept in memory and never saved.
 - **Screen Recording** is used only to capture Discord windows: the Pop Out, or the window you pick in *Video source*. Only video is captured, never audio. While capture runs, macOS shows its screen-recording indicator in the menu bar.
-- **Accessibility / System & App Protection Override** is used only on Discord: to read and press the Pop Out's buttons, forward clicks, measure Discord's control bars, and move and resize the Pop Out. To see Discord's buttons, Discord PiP turns on Discord's accessibility tree (`AXManualAccessibility`, the switch Electron apps provide for assistive tools) only while needed. It turns the tree off after 20 seconds of inactivity and when the app quits.
-- **The Pop Out is always put back.** Discord PiP restores the Pop Out when you hide the PiP or quit, including a quit via `SIGTERM` (`pkill`, logout). If that isn't possible at that moment, it retries, and the restore finishes at the next launch.
+- **Accessibility / System & App Protection Override** is used only on Discord: to read and press the Pop Out's buttons, forward clicks, measure Discord's control bars, move and resize the Pop Out, and bring Discord's main window to the front when you switch to Discord (by pressing that window's entry in Discord's Window menu). To see Discord's buttons, Discord PiP turns on Discord's accessibility tree (`AXManualAccessibility`, the switch Electron apps provide for assistive tools) only while needed. It turns the tree off after 20 seconds of inactivity and when the app quits.
+- **The Pop Out is always put back.** Discord PiP restores the parked Pop Out when you hide the PiP or quit, including a quit via `SIGTERM` (`pkill`, logout); one you've moved onto the screen yourself stays where you put it. If that isn't possible at that moment, it retries, and the restore finishes at the next launch.
 - **No keyboard monitoring.** ⌘⇧M is an ordinary global shortcut (the same mechanism as ⌃⌥⌘P) that is registered only while the pointer is over the visible PiP and removed as soon as it leaves. The app never sees any other key press.
 - **Discord only.** Every capture and Accessibility action is limited to Discord's processes in code; window titles of other apps are never read.
 - **Settings** are stored locally, in the app's macOS preferences (`com.dragangavric.discordpip`). Nothing is logged that could identify call participants.
@@ -173,7 +176,7 @@ make clean
 
 You can override `SIGN_ID="<identity>"` (`SIGN_ID=-` signs ad-hoc), `ARCHS=arm64` for a single-architecture build, and `INSTALL_DIR="$HOME/Applications"`.
 
-**Tests.** `make test` builds the app and the test tools, then runs `tests/e2e.sh`, which tests against a generated window with a known color pattern instead of Discord. It checks cropping, the aspect ratio after a resize, parking (it waits for Stay On Top and leaves a 3 pt strip), leaving a window the user dragged out alone, and restoring it on quit. The test runs a separate copy of the app (*Discord PiP Test*, `com.dragangavric.discordpip.e2e`), so your installed app and its settings aren't touched. The terminal you run it from (Terminal, iTerm, VS Code…) needs both **Screen Recording** and **Accessibility** permission. For about 40 seconds, a test window and a second PiP appear on screen.
+**Tests.** `make test` builds the app and the test tools, then runs `tests/e2e.sh`, which tests against a generated window with a known color pattern instead of Discord. It checks that the PiP is shown at launch, cropping, the aspect ratio after a resize, parking (it waits for Stay On Top and leaves a 3 pt strip), bringing the main window to the front when you switch to the app (and leaving it alone when the app comes back to the front by itself), a parked window shown elsewhere as a smaller copy of itself for a while, as Mission Control does (briefly: it stays parked and the capture keeps its size; longer: it's left alone until it returns to its spot), leaving a window the user dragged out (or dragged out and resized) alone, and restoring it on quit. The test runs a separate copy of the app (*Discord PiP Test*, `com.dragangavric.discordpip.e2e`), so your installed app and its settings aren't touched. The terminal you run it from (Terminal, iTerm, VS Code…) needs **Screen Recording** and **Accessibility** permission, plus **Automation** permission for System Events (the test switches apps with it). The test reads the test app's log with `log show`, which needs an admin account, and the screen must be unlocked. For about 2 minutes, test windows and a second PiP appear on screen, and the focus moves between the test windows a few times and then back.
 
 The test build accepts `-debugSourceTitle "<part of a window title>"` so that a non-Discord window can act as the source. This only works in the test copy (bundle identifier ending in `.e2e`); the real app always ignores it.
 

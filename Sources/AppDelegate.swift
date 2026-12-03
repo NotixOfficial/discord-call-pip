@@ -41,6 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Source picked manually (from the menu); nil = automatic pop-out.
     private var manualWindowID: CGWindowID?
     private var source: SourceWindow?
+    /// The window the automatic pick chose last (the one parking follows). The parked-size bonus goes to it (see tick),
+    /// also in the first automatic round after a window picked by hand was the source.
+    private var autoSourceID: CGWindowID?
     private var missingTicks = 0
     private var retryAfter: [CGWindowID: Date] = [:]
     private var captureStartedAt: Date?
@@ -63,6 +66,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// can see the window again).
     private var restoreRetryCountdown = 0
     private var restoreFastRetries = 0
+    /// When the main Discord window was last brought to the front for the user (see discordCameToFront).
+    private var mainWindowShownAt = Date.distantPast
+    /// The app in front (updated on every activation; when Discord comes to the front, the one before it).
+    private var frontApp = NSWorkspace.shared.frontmostApplication
+    /// When the desktop last changed (on any display).
+    private var spaceChangedAt = Date.distantPast
     /// Automatic paths (⌘⇧M, click, hover) open the permission settings at most once per launch.
     private var accessibilityPrompted = false
     /// Measured Discord bars (top/bottom) in the pop-out; kept until they're measured again.
@@ -140,9 +149,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.restoreFastRetries = 3 }
+            MainActor.assumeIsolated { self?.restoreFastRetries = 3; self?.spaceChangedAt = Date() }
         })
-
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let previous = self.frontApp
+                self.frontApp = app
+                self.discordCameToFront(pid: app.processIdentifier, from: previous)
+            }
+        })
 
         if !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess()
@@ -159,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        parker.unpark() // bring the Discord pop-out back on screen
+        parker.unpark(quitting: true) // bring the Discord pop-out back on screen
         parker.retryPendingRestores()
         parker.savePendingForNextLaunch() // whatever didn't work is restored on the next launch
         call.releaseAll()
@@ -173,26 +192,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if hoverInside { pip.view.syncHoverWithMouse() } // a missed mouseExited must not keep Discord's tree on
         call.releaseIdle(keepAlive: hoverInside && pip.isVisible)
         guard settings.enabled else {
-            if parker.isParked { parker.unpark() } // PiP hidden: let the pop-out be visible
+            parker.unpark() // PiP hidden: let the pop-out be visible
             stopCapture()
             status = .paused
             return
         }
         guard CGPreflightScreenCaptureAccess() else {
-            if parker.isParked { parker.unpark() } // no picture, so no point keeping the pop-out parked
+            parker.unpark() // no picture, so no point keeping the pop-out parked
             stopCapture()
             status = .needsPermission
             return
         }
 
-        let windows = WindowScanner.scan()
+        // Listed whatever their size: Mission Control's thumbnails can be tiny.
+        var keep = parker.watchedIDs
+        if let manual = manualWindowID { keep.insert(manual) }
+        if let current = source { keep.insert(current.id) }
+        let windows = WindowScanner.scan(keeping: keep)
         lastWindows = windows
+        parker.watch(windows) // the parked pop-out, also while another window is the source
         var target: SourceWindow?
         if let manual = manualWindowID {
             target = windows.first { $0.id == manual }
             if target == nil { manualWindowID = nil }
         }
-        if target == nil { target = WindowScanner.pickPopout(windows) }
+        if target == nil {
+            // Only the automatic source counts at its parked size (see parkedSizes), and a parked pop-out that isn't the
+            // source is taken only if there's nothing else while Mission Control shows it: Mission Control shows them all
+            // smaller, and mustn't switch the source (e.g. while a larger pop-out waits for Stay On Top). Once the last
+            // automatic pick is gone (closed), the window parking follows counts in its place.
+            if let id = autoSourceID, !windows.contains(where: { $0.id == id }) { autoSourceID = parker.parkedWindow()?.id }
+            let sizes = parker.parkedSizes(of: windows).filter { $0.key == autoSourceID }
+            let notShownSmaller = windows.filter { $0.id == autoSourceID || parker.parkedSize(whileShownElsewhere: $0) == nil }
+            target = WindowScanner.pickPopout(notShownSmaller, parkedSizes: sizes)
+                ?? WindowScanner.pickPopout(windows, parkedSizes: sizes)
+            if let target { autoSourceID = target.id }
+        }
 
         guard let target else {
             missingTicks += 1
@@ -206,8 +241,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         missingTicks = 0
 
-        let sizeChanged = source.map { $0.bounds.size != target.bounds.size || $0.id != target.id } ?? true
-        source = target
+        // Mission Control shows the parked pop-out as a smaller thumbnail on screen while it's open (and its animations
+        // pass through sizes in between), but the window and its content keep their size: meanwhile it counts as the size
+        // it's parked at (no capture reconfiguration, crop change or bar measurement, which would turn on Discord's
+        // accessibility tree), also if it stays open so long that the pop-out counts as taken out. Parking sees the real
+        // frame. Only for the automatic source, which is the window we park: a window picked by hand may have been
+        // parked, but parking doesn't follow its changes while it's picked (see updateParking).
+        let parking = manualWindowID == nil && settings.parkMode == .edge
+        let thumbnail = parking ? parker.parkedSize(whileShownElsewhere: target) : nil
+        let shown = thumbnail.map { SourceWindow(id: target.id, pid: target.pid, appName: target.appName, title: target.title,
+                                                 bounds: CGRect(origin: target.bounds.origin, size: $0),
+                                                 onScreen: target.onScreen, layer: target.layer) } ?? target
+        let sizeChanged = source.map { $0.bounds.size != shown.bounds.size || $0.id != shown.id } ?? true
+        source = shown
 
         var startedCapture = false
         if capture.windowID != target.id {
@@ -219,13 +265,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             capture.start(windowID: target.id)
             startedCapture = true
             status = .connecting(target.title)
-        } else if sizeChanged {
-            capture.sourceSizeChanged(target.bounds.size)
+        } else {
+            // Every round, not only on a change: a capture that started while Mission Control was open got the
+            // thumbnail's size. (Does nothing if the size is the one already set.)
+            capture.sourceSizeChanged(shown.bounds.size)
+            if sizeChanged {
+                parkingLog.notice(
+                    "source \(target.id, privacy: .public) is now \(Int(shown.bounds.width), privacy: .public)x\(Int(shown.bounds.height), privacy: .public) pt")
+            }
         }
         if sizeChanged || startedCapture { updateAspectAndCrop() }
-        refreshDiscordInsets(target, force: sizeChanged || startedCapture)
+        if thumbnail == nil { refreshDiscordInsets(target, force: sizeChanged || startedCapture) }
         pip.show()
-        updateParking(target, windows: windows)
+        updateParking(target, shown: shown, windows: windows)
         updateBadge(target)
         checkStall(target)
         // While the mouse is over the PiP, refresh the button state every 3 s (not every second: reading goes through Discord).
@@ -243,18 +295,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         parker.retryPendingRestores()
     }
 
-    /// Keeps the pop-out where Discord still renders it (see ParkMode).
-    private func updateParking(_ target: SourceWindow, windows: [SourceWindow]) {
+    /// Keeps the pop-out where Discord still renders it (see ParkMode). `shown`: the target at the size it counts as
+    /// (see tick), which the preferred size is based on.
+    private func updateParking(_ target: SourceWindow, shown: SourceWindow, windows: [SourceWindow]) {
         appliedParkMode = settings.parkMode
         switch settings.parkMode {
         case .off:
-            if parker.isParked { parker.unpark() }
+            parker.unpark()
         case .edge:
             // Never move a manually picked window or the main Discord window.
             guard manualWindowID == nil, !WindowScanner.looksLikeMainWindow(target) else { return }
             // Park only once the pop-out is "Stay On Top" (layer 3): otherwise the 3 pt sliver at the edge would be
             // covered by the first window above it. We try to turn on the pop-out's pin ourselves (up to 3 attempts).
-            if parker.parkedWindowID() != target.id, target.layer == 0 {
+            // (One parked anyway, with Park the pop-out now, stays parking's: also while Mission Control shows it.)
+            if !parker.parks(target.id), target.layer == 0 {
                 let attempts = autoOnTopAttempts[target.id, default: 0]
                 if target.onScreen, attempts < 3, !autoOnTopInFlight, AXWindows.canControl(pid: target.pid) {
                     autoOnTopAttempts[target.id] = attempts + 1
@@ -267,7 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             parker.update(popout: target, allWindows: windows, pipDisplay: pip.targetScreen()?.displayID,
-                          preferredUUID: settings.parkScreenUUID, preferredSize: preferredPopoutSize(for: target))
+                          preferredUUID: settings.parkScreenUUID, preferredSize: preferredPopoutSize(for: shown))
         }
     }
 
@@ -425,9 +479,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Switching to Discord
+
+    /// The user switched to Discord (its Dock icon, ⌘-Tab, Spotlight, a Discord notification, the PiP's Discord
+    /// button). macOS counts the parked pop-out as a visible Discord window, so it doesn't switch to the desktop with
+    /// Discord's main window, and the focus lands in the parked pop-out (or in the main window on a desktop that isn't
+    /// shown): nothing seems to happen. In that case the main window is brought to the front, as if the pop-out
+    /// weren't there.
+    /// Only works when Discord wasn't in front already (macOS tells other apps nothing about a click on the Dock icon
+    /// of the active app), and only for a main window that is open (on any desktop) or minimized.
+    /// `previous`: the app that was in front before. `requested`: the user asked for Discord in the PiP.
+    private func discordCameToFront(pid: pid_t, from previous: NSRunningApplication?, requested: Bool = false) {
+        // The parked pop-out, not the PiP's source: that can be another window picked in the menu.
+        guard let parked = parker.parkedWindow(), parked.pid == pid else { return }
+        let popoutID = parked.id
+        let notAsked = requested ? nil : whyNotAsked(from: previous, popoutID: popoutID) // the pointer and clock move on
+        // Discord restores its focused window as it comes to the front: look where the focus landed a moment later.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let reason = requested ? nil : notAsked ?? self.whyNotAsked(from: previous, popoutID: popoutID, later: true)
+                self.showDiscordMainWindowIfFocusIsHidden(pid: pid, popoutID: popoutID, notAsked: reason)
+            }
+        }
+    }
+
+    /// Why Discord came to the front without the user switching to it (nil: they did). macOS brings Discord back by
+    /// itself, and the main window must not then pop up or pull the user to another desktop. Not covered (left as
+    /// macOS does it): ⌥-clicking Discord in the Dock (it hides the app in front), and switching from a Discord PiP
+    /// window or within a second of a desktop change.
+    /// `later`: checked again a moment after the switch, when only a hide is still being reported (an app that quits
+    /// often hides itself first); an app that quits only then was left by the user, not the reason for the switch.
+    private func whyNotAsked(from previous: NSRunningApplication?, popoutID: CGWindowID, later: Bool = false) -> String? {
+        if clickedOn(popoutID) { return "a click on the parked pop-out" }
+        if Date().timeIntervalSince(spaceChangedAt) < 1 { return "the desktop changed" }
+        guard let previous else { return nil }
+        if previous.isHidden { return "the app in front was hidden" }
+        if later { return nil }
+        // LaunchServices reports a quit up to ~0.2 s after the process is gone: ask the system directly too.
+        if previous.isTerminated || (kill(previous.processIdentifier, 0) == -1 && errno == ESRCH) {
+            return "the app in front quit"
+        }
+        if previous.processIdentifier == ProcessInfo.processInfo.processIdentifier { return "a Discord PiP window closed" }
+        switch previous.bundleIdentifier {
+        case "com.apple.loginwindow": return "after loginwindow: the screen was unlocked or the app in front quit"
+        case "com.apple.ScreenSaver.Engine": return "the screen saver ended"
+        default: return nil
+        }
+    }
+
+    /// A mouse button went down on the pop-out just now: a click or drag on its parked strip also brings Discord to the
+    /// front. (Only where no other window is in front of the strip, such as the Dock.)
+    private func clickedOn(_ popoutID: CGWindowID) -> Bool {
+        let sinceDown = [CGEventType.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
+        return sinceDown < 0.7
+            && NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == Int(popoutID)
+    }
+
+    private func showDiscordMainWindowIfFocusIsHidden(pid: pid_t, popoutID: CGWindowID, notAsked: String?,
+                                                      retries: Int = 4) {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, // the user hasn't moved on already
+              AXWindows.canControl(pid: pid), Date().timeIntervalSince(mainWindowShownAt) > 1 else { return }
+        // Only while the pop-out is parked (practically all off screen; judged by where it is, not by the parker's
+        // state). A pop-out that can be seen is a fine place for the focus.
+        guard let frame = WindowScanner.bounds(of: popoutID) else { return }
+        guard Displays.visibleFraction(of: frame) < PopoutParker.offScreen else {
+            // Shown as a thumbnail of itself: Mission Control is closing (a click on Discord's Dock icon ends it), and
+            // the parked pop-out goes back to the edge in a moment. Look again then.
+            if retries > 0, parker.looksShownByMissionControl(popoutID, at: frame) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.showDiscordMainWindowIfFocusIsHidden(pid: pid, popoutID: popoutID, notAsked: notAsked,
+                                                                   retries: retries - 1)
+                    }
+                }
+            }
+            return
+        }
+        // The focus is in a Discord window that can be seen (e.g. the main window on this desktop): leave it there.
+        if let focused = AXWindows.focusedWindowID(pid: pid), focused != popoutID, WindowScanner.isOnScreen(focused) { return }
+        let main = WindowScanner.scan().filter { $0.pid == pid && WindowScanner.looksLikeMainWindow($0) }
+            .max { $0.area < $1.area }
+        guard let main else {
+            if notAsked == nil { parkingLog.notice("Discord came to the front, but it has no main window to show (closed?)") }
+            return
+        }
+        if let notAsked {
+            parkingLog.notice("Discord came to the front by itself (\(notAsked, privacy: .public)): main window left alone")
+            return
+        }
+        mainWindowShownAt = Date()
+        if !AXWindows.showWindow(main) { parkingLog.notice("Discord came to the front, its main window can't be reached") }
+    }
+
     /// The pop-out is waiting for the user to turn on Stay On Top before it can be parked.
     private func waitingForOnTop(_ t: SourceWindow) -> Bool {
-        settings.parkMode == .edge && manualWindowID == nil && parker.parkedWindowID() != t.id && t.layer == 0
+        settings.parkMode == .edge && manualWindowID == nil && !parker.parks(t.id) && t.layer == 0
             && t.onScreen && !WindowScanner.looksLikeMainWindow(t)
     }
 
@@ -577,7 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 it.isEnabled = false
                 menu.addItem(it)
             }
-            if let src = source, src.layer == 0, parker.parkedWindowID() == src.id || waitingForOnTop(src) {
+            if let src = source, src.layer == 0, parker.parks(src.id) || waitingForOnTop(src) {
                 let it = NSMenuItem(title: "📌 " + L("In the pop-out, turn on Stay On Top (the pin)"), action: nil, keyEquivalent: "")
                 it.isEnabled = false
                 menu.addItem(it)
@@ -740,6 +888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func selectAutoSource() {
+        if manualWindowID != nil { parker.parkedWindowMayHaveMoved() } // it wasn't watched meanwhile
         manualWindowID = nil
         tick()
     }
@@ -812,7 +961,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.opacity = n.doubleValue
     }
 
-    /// Bring Discord to the front (like clicking its Dock icon), e.g. to mute the microphone.
+    /// Bring Discord to the front (like clicking its Dock icon), e.g. to mute the microphone. Its main window comes
+    /// forward even if Discord was already in front with the focus in the parked pop-out (no activation then).
     @objc private func openDiscord() {
         let running = NSWorkspace.shared.runningApplications.first { app in
             if let pid = source?.pid { return app.processIdentifier == pid }
@@ -822,7 +972,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let url else { return }
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] app, _ in
+            guard let pid = app?.processIdentifier else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.discordCameToFront(pid: pid, from: nil, requested: true) }
+            }
+        }
     }
 
     @objc private func openSettings() {

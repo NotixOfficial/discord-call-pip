@@ -3,8 +3,8 @@
 #   make            build/Discord PiP.app (universal: Apple Silicon + Intel)
 #   make install    copy to /Applications (stops a running copy first)
 #   make run        install + open
-#   make test       end-to-end test with a test window (no Discord needed; the terminal needs
-#                   Screen Recording + Accessibility permission)
+#   make test       end-to-end test with a test window (no Discord needed; ~2 min; admin account; the terminal
+#                   needs Screen Recording + Accessibility + Automation (System Events) permission)
 #   make release    build/Discord-PiP-<version>.zip, signed with a secure timestamp
 #   make notarize   notarize + staple the release (NOTARY_PROFILE=<notarytool keychain profile>)
 #   make icon       regenerate Resources/AppIcon.icns

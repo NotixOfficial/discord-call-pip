@@ -78,14 +78,15 @@ enum WindowScanner {
 
     /// All "real" Discord windows (normal window layers, reasonable size), including those on other Spaces.
     /// Window titles are visible only with the Screen Recording permission.
-    static func scan() -> [SourceWindow] {
-        scan(ownerPIDs: discordPIDs(), debug: debugTitle)
+    /// `keeping`: windows listed whatever their size (e.g. the parked pop-out, whose Mission Control thumbnail can be tiny).
+    static func scan(keeping: Set<CGWindowID> = []) -> [SourceWindow] {
+        scan(ownerPIDs: discordPIDs(), debug: debugTitle, keeping: keeping)
     }
 
     /// `ownerPIDs`: the apps whose windows are candidates. `debug`: test build only, any window whose title contains it.
     /// Instead of describing all ~350 windows every second (CGWindowListCopyWindowInfo: ~8 ms of WindowServer time and
     /// ~2 ms here), lists only the window IDs and describes the new windows plus the candidates' windows.
-    static func scan(ownerPIDs pids: Set<pid_t>, debug: String?) -> [SourceWindow] {
+    static func scan(ownerPIDs pids: Set<pid_t>, debug: String?, keeping: Set<CGWindowID> = []) -> [SourceWindow] {
         if pids.isEmpty && debug == nil { ownerOfWindow.removeAll(); return [] }
         guard let idList = DPWindowListCopyIDs([.optionAll, .excludeDesktopElements]) else { return [] }
         let count = CFArrayGetCount(idList)
@@ -114,7 +115,9 @@ enum WindowScanner {
                 let pid = pidNum.int32Value
                 owners[CGWindowID(idNum.uint32Value)] = pid
                 if pid == ownPID { continue }
-                if let w = sourceWindow(info, pid: pid, isCandidate: pids.contains(pid), debug: debug) { result.append(w) }
+                if let w = sourceWindow(info, pid: pid, isCandidate: pids.contains(pid), debug: debug, keeping: keeping) {
+                    result.append(w)
+                }
             }
         }
         ownerOfWindow = owners
@@ -122,7 +125,8 @@ enum WindowScanner {
     }
 
     /// A window description → SourceWindow, if it's acceptable as a source.
-    private static func sourceWindow(_ info: NSDictionary, pid: pid_t, isCandidate: Bool, debug: String?) -> SourceWindow? {
+    private static func sourceWindow(_ info: NSDictionary, pid: pid_t, isCandidate: Bool, debug: String?,
+                                     keeping: Set<CGWindowID>) -> SourceWindow? {
         guard isCandidate || debug != nil else { return nil } // other apps' window titles are never read
         let title = info.object(forKey: kCGWindowName) as? String ?? ""
         let isDebug = debug.map { !title.isEmpty && title.localizedCaseInsensitiveContains($0) } ?? false
@@ -134,9 +138,10 @@ enum WindowScanner {
               let bd = info.object(forKey: kCGWindowBounds),
               let bounds = CGRect(dictionaryRepresentation: bd as! CFDictionary) else { return nil }
         let alpha = (info.object(forKey: kCGWindowAlpha) as? NSNumber)?.doubleValue ?? 1
-        guard alpha > 0.01, bounds.width >= 160, bounds.height >= 100 else { return nil }
+        let id = CGWindowID(idNum.uint32Value)
+        guard alpha > 0.01, bounds.width >= 160 && bounds.height >= 100 || keeping.contains(id) else { return nil }
         return SourceWindow(
-            id: CGWindowID(idNum.uint32Value),
+            id: id,
             pid: pid,
             appName: info.object(forKey: kCGWindowOwnerName) as? String ?? "",
             title: title,
@@ -155,6 +160,15 @@ enum WindowScanner {
             return CGRect(dictionaryRepresentation: bd as! CFDictionary)
         }
         return nil
+    }
+
+    /// Whether the window is on a desktop that is currently shown (and not minimized or hidden).
+    static func isOnScreen(_ id: CGWindowID) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as NSArray? else { return false }
+        for case let info as NSDictionary in list where (info.object(forKey: kCGWindowNumber) as? NSNumber)?.uint32Value == id {
+            return (info.object(forKey: kCGWindowIsOnscreen) as? NSNumber)?.boolValue ?? false
+        }
+        return false
     }
 
     /// Rough estimate of whether the on-screen part of the window is completely covered by opaque windows above
@@ -197,9 +211,11 @@ enum WindowScanner {
     }
 
     /// Picks the call pop-out window among the Discord windows.
-    static func pickPopout(_ windows: [SourceWindow]) -> SourceWindow? {
-        if let debug = debugTitle {
-            return windows.first { $0.title.localizedCaseInsensitiveContains(debug) }
+    /// `parkedSizes`: windows that count at (at least) another size than their own: the parked one, which Mission Control
+    /// shows as a smaller thumbnail (another pop-out mustn't win meanwhile). See PopoutParker.parkedSizes(of:).
+    static func pickPopout(_ windows: [SourceWindow], parkedSizes: [CGWindowID: CGSize] = [:]) -> SourceWindow? {
+        if let debug = debugTitle { // the test's "main window" is titled "<debug title> - Discord"
+            return windows.first { $0.title.localizedCaseInsensitiveContains(debug) && !looksLikeMainWindow($0) }
         }
         let titled = windows.filter { !$0.title.isEmpty }
         let notPopouts: Set<String> = ["Discord Updater", "Discord Crash Reporter"]
@@ -207,6 +223,10 @@ enum WindowScanner {
             !looksLikeMainWindow(w) && !notPopouts.contains(w.title) && !w.title.hasPrefix("Developer Tools")
         }
         // If there are several (e.g. a call pop-out and a stream pop-out), take the largest.
-        return popouts.max { $0.area < $1.area }
+        func area(_ w: SourceWindow) -> CGFloat {
+            guard let parked = parkedSizes[w.id] else { return w.area }
+            return max(w.area, parked.width * parked.height)
+        }
+        return popouts.max { area($0) < area($1) }
     }
 }

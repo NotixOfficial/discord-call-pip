@@ -23,14 +23,20 @@ final class PatternView: NSView {
     }
 }
 
+/// Can take the keyboard focus and be the main window, like Discord's pop-out (borderless windows can't by default).
+final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let screen = NSScreen.screens[0]
 let vf = screen.visibleFrame
 var origin = NSPoint(x: vf.minX + 40, y: vf.minY + 40)
 if args.count > 4, let x = Double(args[3]), let y = Double(args[4]) { origin = NSPoint(x: x, y: y) }
-let win = NSWindow(contentRect: NSRect(origin: origin, size: NSSize(width: 480, height: 300)),
-                   styleMask: [.borderless], backing: .buffered, defer: false)
+let win = KeyableWindow(contentRect: NSRect(origin: origin, size: NSSize(width: 480, height: 300)),
+                        styleMask: [.borderless], backing: .buffered, defer: false)
 win.title = title
 let view = PatternView(frame: NSRect(x: 0, y: 0, width: 480, height: 300))
 win.contentView = view
@@ -40,7 +46,41 @@ let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { _ in
     MainActor.assumeIsolated { view.t += 4; view.needsDisplay = true }
 }
 RunLoop.main.add(timer, forMode: .common)
-// Commands via stdin: "resize W H", "move X Y", "ontop", "normal", "quit"
+
+// Which window has the keyboard focus, printed on every change ("key: <title>").
+NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { n in
+    print("key: \((n.object as? NSWindow)?.title ?? "?")")
+    fflush(stdout)
+}
+
+/// "mainwin": like Discord with a call pop-out: a regular app (Dock icon, menu bar) with a main window titled
+/// "<title> - Discord" that AppKit lists in the Window menu.
+var mainWindow: NSWindow?
+func openMainWindow() {
+    app.setActivationPolicy(.regular)
+    let bar = NSMenu()
+    let appItem = NSMenuItem()
+    appItem.submenu = NSMenu()
+    bar.addItem(appItem)
+    let windowItem = NSMenuItem()
+    let windowMenu = NSMenu(title: "Window")
+    windowItem.submenu = windowMenu
+    bar.addItem(windowItem)
+    app.mainMenu = bar
+    app.windowsMenu = windowMenu
+    let w = NSWindow(contentRect: NSRect(x: vf.midX - 200, y: vf.midY - 150, width: 400, height: 300),
+                     styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+    w.title = title + " - Discord"
+    w.isReleasedWhenClosed = false
+    w.orderFrontRegardless()
+    app.addWindowsItem(w, title: w.title, filename: false)
+    mainWindow = w
+}
+
+var savedFrame: NSRect?
+
+// Commands via stdin: "resize W H", "move X Y", "ontop", "normal", "mainwin", "keypopout", "minimain", "closemain",
+// "pullout", "reshape", "putback", "quit"
 DispatchQueue.global().async {
     while let line = readLine() {
         let p = line.split(separator: " ")
@@ -52,6 +92,24 @@ DispatchQueue.global().async {
                     win.setFrameOrigin(NSPoint(x: x, y: y))
                 } else if p.first == "ontop" { win.level = .floating      // like Discord's "Stay On Top" (layer 3)
                 } else if p.first == "normal" { win.level = .normal
+                } else if p.first == "mainwin" { openMainWindow()
+                } else if p.first == "keypopout" { win.makeKeyAndOrderFront(nil) // the focus is in the (parked) pop-out
+                } else if p.first == "minimain" { mainWindow?.miniaturize(nil)
+                } else if p.first == "pullout" { // like Mission Control: the same picture at half the size, on screen...
+                    let f = win.frame
+                    savedFrame = f
+                    win.setFrame(NSRect(x: vf.minX + 300, y: vf.minY + 200, width: (f.width / 2).rounded(),
+                                        height: (f.height / 2).rounded()), display: true)
+                } else if p.first == "reshape" { // like the user dragging it onto the screen and resizing it (another shape)
+                    let f = win.frame
+                    savedFrame = f
+                    win.setFrame(NSRect(x: vf.minX + 300, y: vf.minY + 200, width: (f.width * 0.6).rounded(),
+                                        height: (f.height * 0.9).rounded()), display: true)
+                } else if p.first == "putback", let f = savedFrame { win.setFrame(f, display: true) // ...and back
+                } else if p.first == "closemain" {
+                    mainWindow?.close()
+                    mainWindow = nil
+                    app.setActivationPolicy(.accessory)
                 } else if p.first == "quit" { exit(0) }
             }
         }

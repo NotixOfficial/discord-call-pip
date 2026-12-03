@@ -77,8 +77,9 @@ final class AppSettings: ObservableObject {
 
     private let d = UserDefaults.standard
 
-    /// The PiP is enabled (shown as soon as a Discord pop-out window exists).
-    @Published var enabled: Bool { didSet { d.set(enabled, forKey: K.enabled) } }
+    /// The PiP is enabled (shown as soon as a Discord pop-out window exists). Deliberately not saved: hiding the PiP
+    /// (⌃⌥⌘P, its close button, stopping the capture) lasts until Discord PiP quits, so it is on after every launch.
+    @Published var enabled = true
     @Published var corner: Corner { didSet { d.set(corner.rawValue, forKey: K.corner) } }
     @Published var offsetX: Double { didSet { d.set(offsetX, forKey: K.offsetX) } }
     @Published var offsetY: Double { didSet { d.set(offsetY, forKey: K.offsetY) } }
@@ -116,6 +117,7 @@ final class AppSettings: ObservableObject {
     }
 
     private enum K {
+        /// Saved by version 1.0 (the PiP stayed hidden after a relaunch); now only removed.
         static let enabled = "enabled"
         static let corner = "corner"
         static let offsetX = "offsetX"
@@ -140,8 +142,8 @@ final class AppSettings: ObservableObject {
     }
 
     private init() {
+        d.removeObject(forKey: K.enabled)
         d.register(defaults: [
-            K.enabled: true,
             K.corner: Corner.topRight.rawValue,
             K.offsetX: AppSettings.defaultMargin,
             K.offsetY: AppSettings.defaultMargin,
@@ -163,7 +165,6 @@ final class AppSettings: ObservableObject {
             K.hideDiscordControls: true,
             K.muteKeyOverPiP: true,
         ])
-        enabled = d.bool(forKey: K.enabled)
         corner = Corner(rawValue: d.string(forKey: K.corner) ?? "") ?? .topRight
         offsetX = d.double(forKey: K.offsetX)
         offsetY = d.double(forKey: K.offsetY)

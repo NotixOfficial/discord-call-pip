@@ -33,7 +33,7 @@
 <h2>First launch (once)</h2>
 <ol>
   <li><b>Screen Recording:</b> System Settings → Privacy &amp; Security → <i>Screen &amp; System Audio Recording</i> (on macOS 14: <i>Screen Recording</i>) → turn on <b>Discord PiP</b>. If macOS offers <i>Quit &amp; Reopen</i>, accept.</li>
-  <li><b>Controlling Discord:</b> Discord PiP moves the Pop Out and presses Discord's buttons (Discord only, never other apps).
+  <li><b>Controlling Discord:</b> Discord PiP moves the Pop Out, presses Discord's buttons and brings Discord's main window to the front when you switch to Discord (Discord only, never other apps).
     <ul>
       <li>On macOS 26/27: Privacy &amp; Security → <i>System &amp; App Protection Override</i> → <b>Discord PiP</b>. Allowing it to control only <b>Discord</b>, “At Any Time”, is enough.</li>
       <li>On macOS 14/15: Privacy &amp; Security → <i>Accessibility</i> → <b>Discord PiP</b>.</li>
@@ -56,6 +56,7 @@
   <tr><td><b>Don't move the pop-out</b></td><td>The Pop Out stays where you put it.</td><td>Whenever you can't see it.</td></tr>
 </table>
 <p><b>To keep the picture live even when you switch desktops on the monitor with the Pop Out:</b> right-click Discord in the Dock → Options → Assign To → <b>All Desktops</b>. The Pop Out (and Discord's main window) then appears on every desktop of that monitor. A full-screen app opens in a desktop of its own, so it can still pause the picture.</p>
+<p><b>Going to Discord:</b> click Discord in the Dock or switch to it with <kbd>⌘</kbd>-Tab as usual. macOS counts the parked Pop Out as a visible Discord window, so it would leave the focus in the parked Pop Out and not switch to the desktop with Discord's main window. Discord PiP brings the main window to the front instead, the way choosing it in Discord's Window menu does, so you also land on its desktop. This works when you switch from another app (not from a Discord PiP window such as Settings; if Discord is already the active app, use the PiP's <b>open Discord</b> button) and needs Discord's main window to be open, on any desktop, or minimized.</p>
 <p>Badges on the PiP: <b>“not on screen”</b> means the Pop Out is on another desktop or in the Dock. <b>“Covered”</b> means some window is over it (turn on Stay On Top). <b>Bring the pop-out back on screen</b> in the menu puts the Pop Out back where it was, and so do hiding the PiP and quitting the app. If you drag the Pop Out back onto the screen yourself, it stays there until you choose <b>Park the pop-out now</b> or the app restarts.</p>
 
 <h2>Streaming (Go Live / screen sharing)</h2>
@@ -73,7 +74,7 @@
   <tr><td><kbd>⌘⇧M</kbd> or the mouse's “Back” button while the pointer is over the PiP</td><td>turns the Discord microphone on or off. A mouse button mapped to <kbd>⌘⇧M</kbd> (for example in Logitech Options+) works too. The shortcut exists only while the pointer is over the PiP; outside it, nothing changes. No keyboard monitoring and no extra permission.</td></tr>
   <tr><td>Buttons at the top left (on hover)</td><td>hide · clicks pass through the PiP · settings · open Discord</td></tr>
   <tr><td>Buttons at the bottom (on hover)</td><td>🎤 microphone · 📷 camera · 🖥 screen share · 📞 end call. Sharing and ending the call need two clicks, because Discord's “Share Your Screen” immediately shares the last screen or window you picked. While you're sharing, the button is red and one click stops it. A red microphone or camera means it's off. These buttons work through Discord's buttons in the Pop Out, so Discord must be in English.</td></tr>
-  <tr><td><kbd>⌃⌥⌘P</kbd></td><td>shows or hides the PiP</td></tr>
+  <tr><td><kbd>⌃⌥⌘P</kbd></td><td>shows or hides the PiP. A hidden PiP is shown again the next time Discord PiP starts.</td></tr>
   <tr><td><kbd>⌃⌥⌘L</kbd></td><td>clicks pass through the PiP (the PiP then almost disappears while the pointer is over it)</td></tr>
 </table>
 <p><b>Discord's controls in the picture:</b> <i>Hide Discord's controls in the PiP</i> is on (menu → Discord pop-out window). It crops Discord's top and bottom button bars out of the PiP and makes the parked Pop Out taller, so the bars fall on the black borders instead of covering the cameras. For the microphone, camera, screen sharing and hanging up, use the buttons in the PiP.</p>
